@@ -18,8 +18,9 @@ deadpool = { workspace = true, features = ["rt_tokio_1"] }
 serde.workspace = true
 serde_json.workspace = true
 redis = { version = "0.27", features = ["tokio-comp", "aio"] }
-# 锁命令超时用 `tokio::time::timeout`；redis 只是传递依赖，不能按名字引用。
-tokio = { workspace = true, features = ["time"] }
+# 锁命令超时用 `tokio::time::timeout`；防护层 singleflight 用 `tokio::sync::watch`，
+# 取消时异步释放锁用 `tokio::runtime::Handle::spawn`。
+tokio = { workspace = true, features = ["time", "sync", "rt"] }
 uuid = { version = "1", features = ["v4"] }
 ecat-tls = { version = "11.0.0", path = "../ecat-tls" }
 # 出站熔断：批次 4 已抽取的 Breaker，逐 client 一个。

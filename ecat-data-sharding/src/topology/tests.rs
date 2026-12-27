@@ -67,6 +67,7 @@ fn table(name: &str, shards: &[&str]) -> ShardTable {
             .map(|name| ShardEndpoint {
                 name: (*name).to_owned(),
                 url: None,
+                physical_table: None,
             })
             .collect(),
     }

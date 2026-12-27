@@ -26,12 +26,21 @@ pub struct ShardTable {
     pub shards: Vec<ShardEndpoint>,
 }
 
-/// 一个分片端点；`url` 只在 `Client` 模式使用。
+/// 一个分片端点；`url` 与 `physical_table` 只在 `Client` 模式使用。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ShardEndpoint {
     pub name: String,
     #[serde(default)]
     pub url: Option<String>,
+    /// 客户端模式下的物理表名覆盖；缺省沿用逻辑表名。
+    ///
+    /// 只接受未加引号的单段 `table` 或两段 `schema.table`（每段 ASCII
+    /// 字母/数字/下划线，首字符不能是数字），拒绝任何可注入 SQL 的字符。
+    /// 同一逻辑表的不同分片允许使用相同物理表名：每个分片端点是独立的
+    /// 数据库目标，分库场景下各库同名表是常态；目录无法证明两个端点是否
+    /// 指向同一物理库，若确实同库请由部署层保证物理表不冲突。
+    #[serde(default)]
+    pub physical_table: Option<String>,
 }
 
 /// 分片算法。
@@ -152,7 +161,8 @@ fn check_algorithm(
 }
 
 impl ShardCatalog {
-    /// 校验表名/键/主键、分片数量、端点唯一性与区间边界。
+    /// 校验表名/键/主键、分片数量、端点唯一性、物理表名安全性与区间边界。
+    /// 同一逻辑表内不同分片允许同名 `physical_table`（各分片是独立数据库）。
     pub fn validate(&self) -> Result<(), ShardError> {
         let mut table_names = HashSet::new();
         for table in &self.tables {
@@ -182,6 +192,15 @@ impl ShardCatalog {
                 if !shard_names.insert(shard.name.as_str()) {
                     return Err(ShardError::Config(format!(
                         "table `{}` has duplicate shard name `{}`",
+                        table.name, shard.name
+                    )));
+                }
+                if let Some(physical) = &shard.physical_table
+                    && !crate::rewrite::is_valid_physical_table(physical)
+                {
+                    return Err(ShardError::Config(format!(
+                        "table `{}` shard `{}`: physical_table `{physical}` must be a safe \
+                         unquoted identifier `table` or `schema.table`",
                         table.name, shard.name
                     )));
                 }

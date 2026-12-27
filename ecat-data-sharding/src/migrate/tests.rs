@@ -10,7 +10,7 @@ use ecat_data_sqlx::{PoolParams, SqlxClient};
 use ecat_lock::{DistributedLock, FenceGuard, FencedLock, LockError};
 use serde_json::json;
 
-use crate::{ShardAlgorithm, ShardCatalog, ShardEndpoint, ShardRouter, ShardTable};
+use crate::{ShardAlgorithm, ShardCatalog, ShardEndpoint, ShardError, ShardRouter, ShardTable};
 
 use super::{KeyRange, ShardMigrator, ShardMove, ShardPlan};
 
@@ -76,6 +76,7 @@ fn table(algorithm: ShardAlgorithm, shards: &[&str]) -> ShardTable {
             .map(|name| ShardEndpoint {
                 name: (*name).into(),
                 url: None,
+                physical_table: None,
             })
             .collect(),
     }
@@ -445,4 +446,39 @@ async fn backfill_refuses_when_fence_is_held() {
         .release("migration:orders", &guard.token)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn migrator_rejects_physical_table_overrides() {
+    let state = db().await;
+    let plan = ShardPlan { moves: vec![] };
+    let clean = range_catalog(&[100], &["s0", "s1"]);
+
+    let mut old = clean.clone();
+    old.tables[0].shards[0].physical_table = Some("orders_0".into());
+    let err = match ShardMigrator::new(plan, HashMap::new(), state.clone(), old, clean.clone()) {
+        Ok(_) => panic!("old catalog physical_table override must be rejected"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, ShardError::Config(ref message) if message.contains("physical_table") && message.contains("old")),
+        "got: {err:?}"
+    );
+
+    let mut new = clean.clone();
+    new.tables[0].shards[1].physical_table = Some("shop.orders_1".into());
+    let err = match ShardMigrator::new(
+        ShardPlan { moves: vec![] },
+        HashMap::new(),
+        state,
+        clean,
+        new,
+    ) {
+        Ok(_) => panic!("new catalog physical_table override must be rejected"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, ShardError::Config(ref message) if message.contains("physical_table") && message.contains("new")),
+        "got: {err:?}"
+    );
 }

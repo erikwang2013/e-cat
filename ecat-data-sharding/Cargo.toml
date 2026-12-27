@@ -30,6 +30,8 @@ ecat-health = { workspace = true, optional = true }
 ecat-config-remote = { version = "11.0.0", path = "../ecat-config-remote", optional = true }
 # 可选：迁移单执行者的 fencing token。ecat-lock 不在 workspace.dependencies 表内。
 ecat-lock = { version = "11.0.0", path = "../ecat-lock", optional = true }
+# 可选：跨分片 XA 2PC 辅助。只需通用 XA traits，不启用 sqlx 参与者。
+ecat-data-2pc = { version = "11.0.0", path = "../ecat-data-2pc", default-features = false, optional = true }
 
 [features]
 health = ["dep:ecat-health"]
@@ -38,6 +40,8 @@ consul = ["dep:ecat-config-remote"]
 etcd = ["dep:ecat-config-remote", "ecat-config-remote/etcd"]
 # 分片迁移/扩缩容执行器（A 阶段）；默认关。
 migrate = ["dep:ecat-lock"]
+# 跨分片 XA 2PC 事务辅助（`ShardRouter::begin_xa`）；默认关。
+2pc = ["dep:ecat-data-2pc"]
 
 [dev-dependencies]
 # outbox 测试跑在 SQLite 内存库上。

@@ -50,7 +50,7 @@ fn from_pool_is_constructible() {
 }
 
 /// 每次调用唯一的共享缓存内存库 URL。
-fn mem_sqlite_url(name: &str) -> String {
+pub(crate) fn mem_sqlite_url(name: &str) -> String {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("sqlite:ecat-test-{name}{n}?mode=memory&cache=shared")

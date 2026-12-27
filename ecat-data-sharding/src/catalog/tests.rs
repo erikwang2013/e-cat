@@ -9,6 +9,7 @@ fn endpoint(name: &str) -> ShardEndpoint {
     ShardEndpoint {
         name: name.to_owned(),
         url: None,
+        physical_table: None,
     }
 }
 
@@ -299,6 +300,76 @@ fn catalog_config_rejects_unknown_keys() {
         "extra": true
     }));
     assert!(result.is_err());
+}
+
+#[test]
+fn catalog_accepts_safe_physical_tables_and_duplicates_across_shards() {
+    let mut users = hash_table("users");
+    users.shards[0].physical_table = Some("users_0".to_owned());
+    users.shards[1].physical_table = Some("shop.users_1".to_owned());
+    // 每个分片端点指向独立数据库，允许重名物理表。
+    users.shards[2].physical_table = Some("users_0".to_owned());
+    assert_eq!(catalog(vec![users]).validate(), Ok(()));
+}
+
+#[test]
+fn catalog_rejects_unsafe_physical_tables() {
+    for bad in [
+        "",
+        "users;drop table x",
+        "1users",
+        "users_0 x",
+        "`users`",
+        "a.b.c",
+        "us-ers",
+        ".users",
+        "users.",
+        "ü",
+    ] {
+        let mut users = hash_table("users");
+        users.shards[0].physical_table = Some(bad.to_owned());
+        let err = catalog(vec![users]).validate().unwrap_err();
+        assert!(
+            matches!(err, ShardError::Config(ref message) if message.contains("physical_table")),
+            "bad physical_table {bad:?} must be rejected, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn catalog_deserializes_optional_physical_table() {
+    let config: ShardingConfig = serde_json::from_value(json!({
+        "mode": "client",
+        "catalog": {"tables": [{
+            "name": "users",
+            "key": "id",
+            "pk": "id",
+            "algorithm": {"hash_mod": {"shards": 2}},
+            "shards": [
+                {"name": "s0", "url": "mysql://s0/users", "physical_table": "users_0"},
+                {
+                    "name": "s1",
+                    "url": "mysql://s1/users",
+                    "physical_table": "shop.users_1"
+                }
+            ]
+        }]}
+    }))
+    .unwrap();
+    assert_eq!(
+        config.catalog.tables[0].shards[0].physical_table.as_deref(),
+        Some("users_0")
+    );
+    assert_eq!(
+        config.catalog.tables[0].shards[1].physical_table.as_deref(),
+        Some("shop.users_1")
+    );
+    assert_eq!(config.validate(), Ok(()));
+
+    // 旧配置省略 physical_table 仍可反序列化。
+    let legacy: ShardEndpoint =
+        serde_json::from_value(json!({"name": "s0", "url": "mysql://s0/users"})).unwrap();
+    assert_eq!(legacy.physical_table, None);
 }
 
 #[test]

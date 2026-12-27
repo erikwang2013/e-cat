@@ -1,6 +1,8 @@
 // Copyright (c) 2026 erik <erik@erik.xyz> — https://erik.xyz
 //! Saga 执行：顺序执行步骤，失败逆序补偿；状态每步落库，可 resume。
 //! 状态更新使用乐观并发（版本号 + owner 租约），同一 saga 同时只有一个执行者。
+//! 执行期间后台心跳按 `lease_timeout / 3` 续租（只刷新 updated_at，不推进版本号），
+//! 长步骤或补偿超过 lease_timeout 也不会被并发 resume 抢占。
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -64,8 +66,8 @@ impl Saga {
         }
     }
 
-    /// 执行权租约超时：持有者在超过该时间未落库更新后，resume 可接管。
-    /// shortcut: 长步骤执行期间不续租，步骤耗时可能超过 lease_timeout 时请调大该值。
+    /// 执行权租约超时：持有者在超过该时间未续租且未落库更新后，resume 可接管。
+    /// 执行期间会自动续租（间隔 `lease_timeout / 3`，最小 1ms）；为 0 时禁用续租。
     pub fn with_lease_timeout(mut self, lease_timeout: Duration) -> Self {
         self.lease_timeout = lease_timeout;
         self
@@ -96,6 +98,7 @@ impl Saga {
                 .ok_or_else(|| SagaError::State(format!("saga `{saga_id}` vanished")))?;
             return self.continue_state(existing, &owner).await;
         }
+        let _lease = self.start_heartbeat(saga_id, &owner);
         self.forward(state, ctx).await
     }
 
@@ -146,6 +149,7 @@ impl Saga {
         }
         state.version = expected + 1;
         state.owner = Some(owner.to_owned());
+        let _lease = self.start_heartbeat(&state.saga_id, owner);
         match state.status {
             // Failed 是旧版本补偿失败写入的状态，同样按补偿重试处理。
             SagaStatus::Compensating | SagaStatus::Failed => {
@@ -159,6 +163,46 @@ impl Saga {
             }
             SagaStatus::Completed | SagaStatus::Compensated => unreachable!(),
         }
+    }
+
+    /// 启动后台续租任务；返回的 guard 在 Drop 时中止任务（覆盖 Ok/Err/panic/取消）。
+    fn start_heartbeat(&self, saga_id: &str, owner: &str) -> LeaseGuard {
+        if self.lease_timeout.is_zero() {
+            return LeaseGuard(None);
+        }
+        let period = (self.lease_timeout / 3).max(Duration::from_millis(1));
+        let store = self.store.clone();
+        let saga_id = saga_id.to_owned();
+        let owner = owner.to_owned();
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await; // 跳过立即触发的首个 tick
+            loop {
+                ticker.tick().await;
+                match store.renew_claim(&saga_id, &owner).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(
+                            saga_id = %saga_id,
+                            owner = %owner,
+                            "saga lease lost; stopping renewal"
+                        );
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            saga_id = %saga_id,
+                            owner = %owner,
+                            error = %error,
+                            "saga lease renewal failed; stopping renewal"
+                        );
+                        break;
+                    }
+                }
+            }
+        });
+        LeaseGuard(Some(handle))
     }
 
     async fn forward(&self, mut state: SagaState, mut ctx: SagaContext) -> Result<(), SagaError> {
@@ -265,6 +309,18 @@ impl Saga {
             }
         }
         Ok(())
+    }
+}
+
+/// 心跳任务的生命周期守卫：无论正常返回、错误、panic 还是外层 future 被取消，
+/// Drop 都会中止后台续租任务。
+struct LeaseGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for LeaseGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
     }
 }
 

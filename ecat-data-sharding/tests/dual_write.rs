@@ -65,6 +65,7 @@ fn table(algorithm: ShardAlgorithm, shards: &[&str]) -> ShardTable {
             .map(|name| ShardEndpoint {
                 name: (*name).into(),
                 url: None,
+                physical_table: None,
             })
             .collect(),
     }
@@ -98,6 +99,7 @@ fn one_shard_catalog(name: &str) -> ShardCatalog {
             shards: vec![ShardEndpoint {
                 name: name.into(),
                 url: None,
+                physical_table: None,
             }],
         }],
     }

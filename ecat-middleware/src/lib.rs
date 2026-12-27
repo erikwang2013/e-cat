@@ -1,4 +1,8 @@
 // Copyright (c) 2026 erik <erik@erik.xyz> — https://erik.xyz
+mod idempotency;
+#[cfg(feature = "redis")]
+mod idempotency_redis;
+mod idempotency_store;
 mod logging;
 mod ratelimit;
 #[cfg(feature = "redis")]
@@ -12,6 +16,10 @@ mod validate;
 #[cfg(feature = "cors")]
 pub use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
+pub use idempotency::{IdempotencyLayer, IdempotencyService};
+#[cfg(feature = "redis")]
+pub use idempotency_redis::RedisIdempotencyStore;
+pub use idempotency_store::{Claim, IdempotencyStore, MemoryIdempotencyStore, StoredResponse};
 pub use logging::LoggingLayer;
 pub use ratelimit::{MemoryStore, RateLimitLayer, RateLimitStore};
 #[cfg(feature = "redis")]

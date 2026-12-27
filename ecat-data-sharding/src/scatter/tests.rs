@@ -14,6 +14,8 @@ use tokio::sync::Semaphore;
 use super::ScatterRequest;
 use crate::{ShardAlgorithm, ShardCatalog, ShardEndpoint, ShardError, ShardRouter, ShardTable};
 
+mod physical;
+
 const SHARDS: [&str; 4] = ["s0", "s1", "s2", "s3"];
 const SQL: &str = "SELECT id, shard FROM users";
 
@@ -100,6 +102,7 @@ fn table() -> ShardTable {
             .map(|name| ShardEndpoint {
                 name: (*name).to_owned(),
                 url: None,
+                physical_table: None,
             })
             .collect(),
     }

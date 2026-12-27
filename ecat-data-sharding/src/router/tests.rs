@@ -4,10 +4,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use ecat_data::{Dialect, RdbmsClient, RdbmsError, Row, SqlExecutor, Transaction};
+use ecat_data::{
+    Dialect, RdbmsClient, RdbmsError, Row, SqlExecutor, Transaction, TransactionInner,
+};
 use serde_json::{Value, json};
 
 use crate::{ShardAlgorithm, ShardCatalog, ShardEndpoint, ShardError, ShardRouter, ShardTable};
+
+mod physical;
 
 const SHARDS: [&str; 4] = ["s0", "s1", "s2", "s3"];
 const DIALECTS: [Dialect; 4] = [
@@ -17,21 +21,41 @@ const DIALECTS: [Dialect; 4] = [
     Dialect::Mssql,
 ];
 
-/// 共享调用日志：`"分片名:方法"`；`dialect()` 是本地判断、不记。
+/// 共享调用日志：`"分片名:方法"` 与 `(分片名, 方法, SQL)`；`dialect()` 不记。
 #[derive(Clone)]
-struct Log(Arc<Mutex<Vec<String>>>);
+struct Log {
+    entries: Arc<Mutex<Vec<String>>>,
+    sqls: Arc<Mutex<Vec<(String, String, String)>>>,
+}
 
 impl Log {
     fn new() -> Self {
-        Self(Arc::new(Mutex::new(Vec::new())))
+        Self {
+            entries: Arc::default(),
+            sqls: Arc::default(),
+        }
     }
 
     fn push(&self, shard: &str, method: &str) {
-        self.0.lock().unwrap().push(format!("{shard}:{method}"));
+        self.entries
+            .lock()
+            .unwrap()
+            .push(format!("{shard}:{method}"));
+    }
+
+    fn sql(&self, shard: &str, method: &str, sql: &str) {
+        self.sqls
+            .lock()
+            .unwrap()
+            .push((shard.to_owned(), method.to_owned(), sql.to_owned()));
     }
 
     fn entries(&self) -> Vec<String> {
-        self.0.lock().unwrap().clone()
+        self.entries.lock().unwrap().clone()
+    }
+
+    fn sqls(&self) -> Vec<(String, String, String)> {
+        self.sqls.lock().unwrap().clone()
     }
 }
 
@@ -51,48 +75,52 @@ impl FakeClient {
         })
     }
 
-    fn record<T>(&self, method: &str, ok: T) -> Result<T, RdbmsError> {
+    fn record<T>(&self, method: &str, sql: &str, ok: T) -> Result<T, RdbmsError> {
         self.log.push(self.name, method);
+        self.log.sql(self.name, method, sql);
         Ok(ok)
     }
 }
 
 #[async_trait]
 impl SqlExecutor for FakeClient {
-    async fn execute(&self, _sql: &str) -> Result<u64, RdbmsError> {
-        self.record("execute", 11)
+    async fn execute(&self, sql: &str) -> Result<u64, RdbmsError> {
+        self.record("execute", sql, 11)
     }
-    async fn query(&self, _sql: &str) -> Result<Vec<Row>, RdbmsError> {
-        self.record("query", self.rows())
+    async fn query(&self, sql: &str) -> Result<Vec<Row>, RdbmsError> {
+        self.record("query", sql, self.rows())
     }
     async fn execute_with(
         &self,
-        _sql: &str,
+        sql: &str,
         _params: &[serde_json::Value],
     ) -> Result<u64, RdbmsError> {
-        self.record("execute_with", 12)
+        self.record("execute_with", sql, 12)
     }
     async fn query_with(
         &self,
-        _sql: &str,
+        sql: &str,
         _params: &[serde_json::Value],
     ) -> Result<Vec<Row>, RdbmsError> {
-        self.record("query_with", self.rows())
+        self.record("query_with", sql, self.rows())
     }
     async fn query_write(
         &self,
-        _sql: &str,
+        sql: &str,
         _params: &[serde_json::Value],
     ) -> Result<Vec<Row>, RdbmsError> {
-        self.record("query_write", self.rows())
+        self.record("query_write", sql, self.rows())
     }
     async fn execute_then_query(
         &self,
-        _first: &str,
+        first: &str,
         _first_params: &[serde_json::Value],
-        _second: &str,
+        second: &str,
     ) -> Result<Vec<Row>, RdbmsError> {
-        self.record("execute_then_query", self.rows())
+        self.log.push(self.name, "execute_then_query");
+        self.log.sql(self.name, "execute_then_query.first", first);
+        self.log.sql(self.name, "execute_then_query.second", second);
+        Ok(self.rows())
     }
     fn dialect(&self) -> Dialect {
         self.dialect
@@ -105,11 +133,65 @@ impl FakeClient {
     }
 }
 
+/// 记录事务内 SQL 的假 `TransactionInner`。
+struct FakeTx {
+    name: &'static str,
+    dialect: Dialect,
+    log: Log,
+}
+
+#[async_trait]
+impl TransactionInner for FakeTx {
+    async fn execute(&mut self, sql: &str) -> Result<u64, RdbmsError> {
+        self.log.push(self.name, "tx:execute");
+        self.log.sql(self.name, "tx:execute", sql);
+        Ok(1)
+    }
+    async fn query(&mut self, sql: &str) -> Result<Vec<Row>, RdbmsError> {
+        self.log.push(self.name, "tx:query");
+        self.log.sql(self.name, "tx:query", sql);
+        Ok(Vec::new())
+    }
+    async fn execute_with(
+        &mut self,
+        sql: &str,
+        _params: &[serde_json::Value],
+    ) -> Result<u64, RdbmsError> {
+        self.log.push(self.name, "tx:execute_with");
+        self.log.sql(self.name, "tx:execute_with", sql);
+        Ok(1)
+    }
+    async fn query_with(
+        &mut self,
+        sql: &str,
+        _params: &[serde_json::Value],
+    ) -> Result<Vec<Row>, RdbmsError> {
+        self.log.push(self.name, "tx:query_with");
+        self.log.sql(self.name, "tx:query_with", sql);
+        Ok(Vec::new())
+    }
+    fn dialect(&self) -> Dialect {
+        self.dialect
+    }
+    async fn commit(&mut self) -> Result<(), RdbmsError> {
+        self.log.push(self.name, "tx:commit");
+        Ok(())
+    }
+    async fn rollback(&mut self) -> Result<(), RdbmsError> {
+        self.log.push(self.name, "tx:rollback");
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl RdbmsClient for FakeClient {
     async fn transaction(&self) -> Result<Transaction, RdbmsError> {
         self.log.push(self.name, "transaction");
-        Ok(Transaction::new())
+        Ok(Transaction::with_inner(Box::new(FakeTx {
+            name: self.name,
+            dialect: self.dialect,
+            log: self.log.clone(),
+        })))
     }
 }
 
@@ -124,6 +206,7 @@ fn table(name: &str, algorithm: ShardAlgorithm, shard_names: &[&str]) -> ShardTa
             .map(|name| ShardEndpoint {
                 name: (*name).to_owned(),
                 url: None,
+                physical_table: None,
             })
             .collect(),
     }

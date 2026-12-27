@@ -84,7 +84,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_fails_bad_url() {
-        let result = RedisRateLimitStore::connect("redis://nonexistent:9999").await;
+        let result = RedisRateLimitStore::connect("redis://127.0.0.1:1").await;
         assert!(result.is_err());
     }
 }

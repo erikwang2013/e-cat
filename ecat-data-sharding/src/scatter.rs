@@ -1,6 +1,7 @@
 // Copyright (c) 2026 erik <erik@erik.xyz> — https://erik.xyz
-//! 显式 scatter：同一条 SQL 扇出到表的所有分片，归并排序/去重/分页；
-//! 任一分片失败或总超时整体报错，不返回部分结果。
+//! 显式 scatter：同一条 SQL 扇出到表的所有分片（按端点 `physical_table` 做
+//! 每分片表名改写），归并排序/去重/分页；任一分片失败或总超时整体报错，
+//! 不返回部分结果。
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -15,9 +16,11 @@ use tokio::task::JoinSet;
 mod tests;
 
 use crate::catalog::ShardError;
+use crate::rewrite::rewrite_table;
 use crate::router::ShardRouter;
 
-/// 一次显式 scatter 的输入；`sql` 原样发给每个分片，不做改写。
+/// 一次显式 scatter 的输入；`sql` 按各分片端点的 `physical_table` 做保守
+/// 表名改写（未配置覆盖的分片原样下发；改写失败在触达任何分片前整体报错）。
 pub struct ScatterRequest {
     /// 目录中的表名：决定分片集合与去重主键。
     pub table: String,
@@ -45,18 +48,35 @@ impl ShardRouter {
         }
         // 取一份 owned 快照，读锁不能跨 `.await`；热更新不影响本次 scatter。
         let table = self.catalog().table(&req.table)?.clone();
+        // 先完成所有分片的 SQL 改写与客户端解析：任一改写失败都在触达任何分片前报错。
+        let mut targets = Vec::with_capacity(table.shards.len());
+        for shard in &table.shards {
+            let client = self.clients.get(&shard.name).ok_or_else(|| {
+                ShardError::Config(format!("shard `{}` has no client", shard.name))
+            })?;
+            let sql = match shard
+                .physical_table
+                .as_deref()
+                .filter(|physical| *physical != table.name)
+            {
+                Some(physical) => {
+                    rewrite_table(&req.sql, &table.name, physical).map_err(|error| {
+                        ShardError::Config(format!(
+                            "scatter SQL rewrite failed for table `{}` shard `{}`: {error}",
+                            table.name, shard.name
+                        ))
+                    })?
+                }
+                None => req.sql.clone(),
+            };
+            targets.push((Arc::clone(client), sql));
+        }
         let mut results: Vec<Option<Vec<Row>>> = table.shards.iter().map(|_| None).collect();
         let mut failed: Vec<String> = Vec::new();
         let permits = Arc::new(Semaphore::new(req.max_concurrency));
         let mut tasks = JoinSet::new();
-        for (index, shard) in table.shards.iter().enumerate() {
-            let client = self.clients.get(&shard.name).ok_or_else(|| {
-                ShardError::Config(format!("shard `{}` has no client", shard.name))
-            })?;
-            let client = Arc::clone(client);
+        for (index, (client, sql)) in targets.into_iter().enumerate() {
             let permits = Arc::clone(&permits);
-            // 不做 SQL 解析/改写：同一个串、同一组参数原样发到每个分片。
-            let sql = req.sql.clone();
             let params = req.params.clone();
             tasks.spawn(async move {
                 let permit = match permits.acquire_owned().await {

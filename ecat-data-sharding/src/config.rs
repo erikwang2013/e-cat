@@ -21,7 +21,7 @@ pub enum ShardingMode {
 }
 
 impl ShardingConfig {
-    /// 校验目录，并检查该模式下的端点 `url` 约束。
+    /// 校验目录，并检查该模式下的端点 `url` / `physical_table` 约束。
     pub fn validate(&self) -> Result<(), ShardError> {
         self.catalog.validate()?;
         for table in &self.catalog.tables {
@@ -34,6 +34,12 @@ impl ShardingConfig {
                     ShardingMode::Proxy if has_url => {
                         return Err(ShardError::Config(format!(
                             "table `{}` shard `{}`: proxy mode forbids per-shard urls",
+                            table.name, shard.name
+                        )));
+                    }
+                    ShardingMode::Proxy if shard.physical_table.is_some() => {
+                        return Err(ShardError::Config(format!(
+                            "table `{}` shard `{}`: proxy mode forbids per-shard physical_table",
                             table.name, shard.name
                         )));
                     }

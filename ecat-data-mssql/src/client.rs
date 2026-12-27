@@ -152,6 +152,11 @@ fn db_err(e: tiberius::error::Error) -> RdbmsError {
     RdbmsError::Database(e.to_string())
 }
 
+/// 事务已结束或已被超时作废时的统一错误。
+fn tx_finished() -> RdbmsError {
+    RdbmsError::Database("transaction already finished/poisoned".into())
+}
+
 /// 绑定值的引用切片：`query`/`execute` 收的是 `&[&dyn ToSql]`。
 fn to_sql_refs(binds: &[Bind]) -> Vec<&dyn ToSql> {
     binds.iter().map(|b| b as &dyn ToSql).collect()
@@ -242,25 +247,30 @@ impl SqlExecutor for MssqlClient {
 /// **drop 语义**：本结构被 drop（即 [`Transaction`] 既没提交也没回滚）时，连接会
 /// 带着未关闭的事务直接回到池里。清脏由 `MssqlManager::recycle` 负责 —— 依据就是
 /// 连接上的 `in_transaction` 标记，本结构在 drop 时**不需要**做任何事（Drop 里也
-/// 没法 await 回滚）。见 [`Self::finish`]。
+/// 没法 await 回滚）。提交/回滚成功后清掉该标记，归还时 `recycle` 不再重复回滚；
+/// 失败则保留标记，交由 `recycle` 处理（回滚失败 → 连接被池子丢弃重建）。
 ///
 /// **超时语义**：四个执行方法与客户端一样套 [`run_with_timeout`] —— 事务里挂死的
-/// 查询一样会永久占住连接，事务不是例外。但超时把查询从半路切断后，**事务状态
-/// 不再确定**（服务端可能已执行、可能还在执行、也可能已中止），本结构不会自作
-/// 主张回滚，只返回 [`RdbmsError::Timeout`] 交由调用方判断；**调用方应当回滚或
-/// 直接丢弃本事务，不要在这个事务上继续执行**。
+/// 查询一样会永久占住连接，事务不是例外。超时把查询从半路切断后 **TDS 流状态
+/// 不确定**（服务端可能已执行、可能还在执行、也可能已中止），因此本 wrapper
+/// **fail-closed**：立即把连接从池中摘除并关闭（`Object::take` + drop；SQL Server
+/// 在会话终止时回滚该会话的未提交事务，不确定的连接不会回到池里被复用），之后
+/// 该事务上的任何语句、commit、rollback 都返回错误，commit 绝不会静默 `Ok(())`。
 struct MssqlTransaction {
-    conn: Object<MssqlManager>,
+    conn: Option<Object<MssqlManager>>,
     query_timeout: Option<Duration>,
 }
 
 impl MssqlTransaction {
-    /// 事务结束（提交或回滚成功）后清掉脏标记，归还时 `recycle` 就不会再回滚一次。
-    ///
-    /// 失败**不清标记**：连接的状态已经不确定，留着让 `recycle` 去处理
-    /// （大概率是回滚失败 → 连接被池子丢弃重建）。
-    fn finish(&mut self) {
-        self.conn.in_transaction = false;
+    /// 超时即作废：摘除并关闭连接（触发服务端回滚），之后 `conn` 为 `None`，
+    /// 所有操作（含 commit/rollback）都走 [`tx_finished`] 报错。
+    fn poison_if_timeout<T>(&mut self, res: Result<T, RdbmsError>) -> Result<T, RdbmsError> {
+        if matches!(res, Err(RdbmsError::Timeout(_))) {
+            if let Some(conn) = self.conn.take() {
+                drop(Object::take(conn));
+            }
+        }
+        res
     }
 }
 
@@ -268,39 +278,63 @@ impl MssqlTransaction {
 impl TransactionInner for MssqlTransaction {
     // 四个执行方法与客户端同一套 `run_with_timeout`（超时语义见结构体文档）。
     async fn execute(&mut self, sql: &str) -> Result<u64, RdbmsError> {
-        run_with_timeout(BackendKind::Rdbms, self.query_timeout, async {
-            let result = self.conn.execute(sql, &[]).await.map_err(db_err)?;
-            Ok(result.total())
-        })
-        .await
+        let res = match self.conn.as_mut() {
+            Some(conn) => {
+                run_with_timeout(BackendKind::Rdbms, self.query_timeout, async {
+                    let result = conn.execute(sql, &[]).await.map_err(db_err)?;
+                    Ok(result.total())
+                })
+                .await
+            }
+            None => Err(tx_finished()),
+        };
+        self.poison_if_timeout(res)
     }
 
     async fn query(&mut self, sql: &str) -> Result<Vec<Row>, RdbmsError> {
-        run_with_timeout(BackendKind::Rdbms, self.query_timeout, async {
-            let stream = self.conn.query(sql, &[]).await.map_err(db_err)?;
-            rows_to_result(stream.into_first_result().await.map_err(db_err)?)
-        })
-        .await
+        let res = match self.conn.as_mut() {
+            Some(conn) => {
+                run_with_timeout(BackendKind::Rdbms, self.query_timeout, async {
+                    let stream = conn.query(sql, &[]).await.map_err(db_err)?;
+                    rows_to_result(stream.into_first_result().await.map_err(db_err)?)
+                })
+                .await
+            }
+            None => Err(tx_finished()),
+        };
+        self.poison_if_timeout(res)
     }
 
     async fn execute_with(&mut self, sql: &str, params: &[Value]) -> Result<u64, RdbmsError> {
-        run_with_timeout(BackendKind::Rdbms, self.query_timeout, async {
-            let binds: Vec<Bind> = params.iter().map(Bind::from_json).collect();
-            let refs = to_sql_refs(&binds);
-            let result = self.conn.execute(sql, &refs).await.map_err(db_err)?;
-            Ok(result.total())
-        })
-        .await
+        let res = match self.conn.as_mut() {
+            Some(conn) => {
+                run_with_timeout(BackendKind::Rdbms, self.query_timeout, async {
+                    let binds: Vec<Bind> = params.iter().map(Bind::from_json).collect();
+                    let refs = to_sql_refs(&binds);
+                    let result = conn.execute(sql, &refs).await.map_err(db_err)?;
+                    Ok(result.total())
+                })
+                .await
+            }
+            None => Err(tx_finished()),
+        };
+        self.poison_if_timeout(res)
     }
 
     async fn query_with(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, RdbmsError> {
-        run_with_timeout(BackendKind::Rdbms, self.query_timeout, async {
-            let binds: Vec<Bind> = params.iter().map(Bind::from_json).collect();
-            let refs = to_sql_refs(&binds);
-            let stream = self.conn.query(sql, &refs).await.map_err(db_err)?;
-            rows_to_result(stream.into_first_result().await.map_err(db_err)?)
-        })
-        .await
+        let res = match self.conn.as_mut() {
+            Some(conn) => {
+                run_with_timeout(BackendKind::Rdbms, self.query_timeout, async {
+                    let binds: Vec<Bind> = params.iter().map(Bind::from_json).collect();
+                    let refs = to_sql_refs(&binds);
+                    let stream = conn.query(sql, &refs).await.map_err(db_err)?;
+                    rows_to_result(stream.into_first_result().await.map_err(db_err)?)
+                })
+                .await
+            }
+            None => Err(tx_finished()),
+        };
+        self.poison_if_timeout(res)
     }
 
     fn dialect(&self) -> Dialect {
@@ -308,14 +342,20 @@ impl TransactionInner for MssqlTransaction {
     }
 
     async fn commit(&mut self) -> Result<(), RdbmsError> {
-        self.conn.commit_transaction().await.map_err(db_err)?;
-        self.finish();
+        let Some(conn) = self.conn.as_mut() else {
+            return Err(tx_finished());
+        };
+        conn.commit_transaction().await.map_err(db_err)?;
+        conn.in_transaction = false;
         Ok(())
     }
 
     async fn rollback(&mut self) -> Result<(), RdbmsError> {
-        self.conn.rollback_transaction().await.map_err(db_err)?;
-        self.finish();
+        let Some(conn) = self.conn.as_mut() else {
+            return Err(tx_finished());
+        };
+        conn.rollback_transaction().await.map_err(db_err)?;
+        conn.in_transaction = false;
         Ok(())
     }
 }
@@ -330,7 +370,7 @@ impl RdbmsClient for MssqlClient {
         // `MssqlManager::recycle`（见 pool.rs 的清脏说明）。
         conn.in_transaction = true;
         Ok(Transaction::with_inner(Box::new(MssqlTransaction {
-            conn,
+            conn: Some(conn),
             query_timeout: self.query_timeout,
         })))
     }

@@ -45,6 +45,7 @@ fn table_named(name: &str, algorithm: ShardAlgorithm, shards: &[&str]) -> ShardT
             .map(|name| ShardEndpoint {
                 name: (*name).into(),
                 url: None,
+                physical_table: None,
             })
             .collect(),
     }

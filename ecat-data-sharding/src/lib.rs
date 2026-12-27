@@ -11,9 +11,12 @@ mod id;
 mod migrate;
 mod outbox;
 mod proxy;
+mod rewrite;
 mod router;
 mod scatter;
 mod topology;
+#[cfg(feature = "2pc")]
+mod xa;
 
 pub use budget::{PoolBudget, validate_pool_budget};
 pub use catalog::{
@@ -39,3 +42,5 @@ pub use topology::ConsulTopologySource;
 #[cfg(feature = "etcd")]
 pub use topology::EtcdTopologySource;
 pub use topology::{StaticTopology, TopologySource};
+#[cfg(feature = "2pc")]
+pub use xa::{ShardXaError, ShardXaTx};
