@@ -1,6 +1,6 @@
 # Ecat data-layer scale-out
 
-> Status: `11.0.0` (current). This page describes additive, default-off data-layer
+> Status: `12.0.0` (current). This page describes additive, default-off data-layer
 > capabilities introduced in 7.2.0 and hardened in 7.2.1. Existing `SqlExecutor` / `RdbmsClient` / `Cache` / `Entity` /
 > `Dialect` APIs and config fields are unchanged; new behavior ships in new crates and features.
 
@@ -10,12 +10,13 @@
 
 | Capability | Crate | Feature / entry point | Default |
 |---|---|---|---|
-| Sharding, scatter, Snowflake, outbox, migration | `ecat-data-sharding` | `health` / `consul` / `etcd` / `migrate` | off |
+| Sharding, scatter, Snowflake, outbox, migration, cross-shard XA helper | `ecat-data-sharding` | `health` / `consul` / `etcd` / `migrate` / `2pc` | off |
 | Hot/cold tiering, ClickHouse/S3 sinks, cross-boundary query, CLI | `ecat-data-tiering` | `clickhouse` / `s3` / `health` / `cli` | off |
 | Saga engine | `ecat-saga` | standalone crate | opt-in |
 | opt-in XA 2PC | `ecat-data-2pc` | `sqlx` (default on, MySQL/PostgreSQL only) | off in the facade (`2pc`) |
 | Background worker lifecycle | `ecat` | `worker` | off |
 | Shared Redis cache+lock pool | `ecat-data-redis` | always available | old constructors stay single-connection |
+| Redis cache penetration/breakdown/avalanche protection | `ecat-data-redis` | `CacheProtection` (optional `DistributedLock`) | always available |
 
 Facade features: `sharding` / `tiering` / `saga` / `"2pc"` / `worker`.
 The target MySQL line is 8.4 LTS / 9.x; 8.0 support is compatibility-only.
@@ -46,6 +47,32 @@ proxy configuration byte-for-byte; non-portable Java `hashCode` algorithms are n
 to agree. `ShardCatalog::validate` checks names, key/pk, shard count, duplicate endpoints,
 and range boundaries.
 
+In `client` mode each shard may declare a physical table name `physical_table` (one-part
+`table` or two-part `schema.table`, defaulting to the logical table name) for same-database
+table sharding; `proxy` mode forbids the override. `ShardCatalog::validate` enforces safe
+identifiers (ASCII letters/digits/underscore, not starting with a digit).
+
+```yaml
+sharding:
+  mode: client
+  catalog:
+    tables:
+      - name: orders
+        key: user_id
+        pk: id
+        algorithm: { hash_mod: { shards: 2 } }
+        shards:
+          - { name: s0, url: "mysql://user:pass@127.0.0.1:3306/app0", physical_table: orders_0 }
+          - { name: s1, url: "mysql://user:pass@127.0.0.1:3306/app1", physical_table: orders_1 }
+```
+
+With a physical-table override, the six `KeyedClient` methods, statements inside
+`transaction()`, `scatter` (rewritten per shard), and `DualWrite` replace identifiers equal
+to the logical table name with the shard's physical name; without an override SQL passes
+through unchanged. The rewriter is lexical (skips strings/comments, understands quotes and
+`schema.table`), not a full SQL parser; see Known limitations. The migration executor fails
+closed on any `physical_table` override (configuration error).
+
 ### 1.2 Request-bound shards
 
 ```rust
@@ -72,7 +99,8 @@ let rows = router.scatter(&ScatterRequest {
 ```
 
 Any shard failure or the total timeout fails the whole call; merge, primary-key dedupe, and
-pagination happen in memory. `Snowflake` supplies global IDs; the outbox store and relay
+pagination happen in memory. With `physical_table`, each shard's SQL is rewritten to its
+physical table before dispatch. `Snowflake` supplies global IDs; the outbox store and relay
 provide idempotent cross-shard event delivery.
 
 ### 1.3 Migration / rebalance
@@ -125,6 +153,8 @@ dual.for_key("orders", &json!(id))?
 - `shard_migration_jobs` stores phase/cursor/rows/checksum; `FencedLock` protects a single
   executor.
 - Re-running after rollback re-enters backfill/verify instead of getting stuck.
+- The migration executor does not support `physical_table` overrides: any shard with a
+  physical table in the old or new catalog returns `ShardError::Config`.
 - Phase B uses ShardingSphere-Scaling directly; this executor covers Phase A.
 
 ## 2. Hot/cold tiering
@@ -219,14 +249,21 @@ sole “am I still the holder?” test.
 ### 3.2 Saga
 
 ```rust
-let saga = Saga::new(vec![step_a, step_b, step_c], store);
-saga.run("order-42", ctx).await?;       // failure => reverse compensation; compensation failure => CompensationFailed
+let saga = Saga::new(vec![step_a, step_b, step_c], store)
+    .with_lease_timeout(Duration::from_secs(60));
+saga.run("order-42", ctx).await?;       // failure => reverse compensation
 saga.resume("order-42").await?;         // resume from persisted current_step
 ```
 
 Steps and compensations must be idempotent. `SagaContext` carries `idempotency_key`; state
-lives in `saga_instances` / `saga_steps`. `Failed` is not retried automatically; it needs an
-operator.
+lives in `saga_instances` / `saga_steps`. Ownership is protected by an owner lease plus
+version CAS: after claiming, `run`/`resume` renew it via `SagaStateStore::renew_claim` every
+`lease_timeout / 3` (refreshing `updated_at` only, never `version`; default lease 300s,
+`with_lease_timeout(0)` disables renewal); the heartbeat stops automatically on completion,
+error, or cancellation, and logging stops renewing if ownership is lost. Concurrent
+`run`/`resume` calls return `Conflict` while the lease is live. A failed compensation stays
+`Compensating` and can be retried with `resume()`; legacy `Failed` state is retried through
+compensation too.
 
 ### 3.3 opt-in XA 2PC (MySQL/PostgreSQL only)
 
@@ -255,7 +292,27 @@ tx.commit().await?;                      // END -> PREPARE all -> decision -> CO
   pinned to the single server holding its branches; do not put a load-balanced proxy in
   front of an XA participant unless it guarantees session/server affinity for XA RECOVER
   and the prepared XID. The coordinator DB is a single point; production needs external HA.
-- 2PC is not wired into `KeyedClient` / `scatter`; it is an explicit API.
+- The coordinator heartbeats its log row during `begin` (default 60s lease, configurable via
+  `with_lease_timeout`), and `recover()` skips rows whose lease is still fresh.
+  Dropping `DistributedTx` or cancelling commit/rollback cleans up best-effort (rolls back
+  when no commit decision exists; otherwise releases pinned connections for recovery).
+- 2PC is not invoked automatically by `KeyedClient` / `scatter`; the `2pc` feature of
+  `ecat-data-sharding` adds an explicit cross-shard helper that opens branches only for the
+  distinct shards targeted by the keys and applies physical-table rewriting:
+
+```rust
+// participants: key = shard name, value = XA participant on that shard's DB (registered in coordinator)
+let tx = router
+    .begin_xa(&coordinator, &participants, "orders", &[json!(42), json!(43)])
+    .await?;
+tx.execute_for_key("orders", &json!(42),
+    "UPDATE orders SET status = ? WHERE id = ?", &[json!("paid"), json!(42)]).await?;
+tx.commit().await?; // or tx.rollback().await?
+```
+
+  Prerequisites: MySQL/PostgreSQL only; build each shard participant with
+  `SqlxXaParticipant::new(&SqlxClient)`; the coordinator log DB may be separate from business
+  shards; `execute_for_key` runs a single write statement only.
 
 ### 3.4 Shared Redis pool and remote topology
 
@@ -289,7 +346,69 @@ owns its own run budget. `background_worker_with_handle` returns `(Self, WorkerH
 callers that need to trigger `handle.shutdown()` / `handle.wait().await` early; both are
 idempotent and the handle is cheap to clone.
 
-## 4. MySQL 8.4 / 9 and compatibility
+## 4. Cache protection and request idempotency
+
+### 4.1 Redis cache penetration / breakdown / avalanche protection (`ecat-data-redis`)
+
+```rust
+use ecat_data_redis::{CacheProtection, ProtectConfig, RedisLock};
+
+let lock = RedisLock::connect("redis://127.0.0.1:6379").await?;
+let protected = CacheProtection::new(cache, ProtectConfig::default())
+    .with_lock(Arc::new(lock)); // any DistributedLock; RedisLock implements it
+let value = protected
+    .get_or_load("user:42", Duration::from_secs(300), || async {
+        // load from source; Ok(None) means the row does not exist
+        Ok(Some(b"payload".to_vec()))
+    })
+    .await?;
+```
+
+- Penetration: a loader `Ok(None)` is negative-cached under the reserved `NULL_KEY_PREFIX`
+  key with `null_ttl` (default 30s; 0 disables); later hits return `Ok(None)` without calling
+  the loader, and `CacheProtection` rejects user keys starting with that prefix.
+  `BloomFilter` is a dependency-free existence filter (single-process, maintained by callers
+  after positive loads).
+- Breakdown: concurrent misses for the same key in one process coalesce through singleflight;
+  `.with_lock(...)` adds cross-process mutual exclusion via a Redis `SET NX PX` lock with a
+  cache re-check. Waiters poll up to `lock_wait`, then fall back to a direct load when the
+  lock is unavailable or errors (liveness over dedup). Locks are released on success, error,
+  and cancellation (async release on drop needs a Tokio runtime, otherwise the bounded lock
+  TTL expires it).
+- Avalanche: `jitter_ttl(key, ttl, ratio)` spreads TTLs downward using deterministic
+  splitmix64 over key+time, landing in `[ttl*(1-ratio), ttl]`; also usable with plain `Cache::set`.
+- Positive values are stored under the original key as raw bytes (no envelope), keeping plain
+  `Cache` reads compatible; loader errors are not cached and propagate to coalesced waiters.
+
+### 4.2 HTTP request idempotency (`ecat-middleware`)
+
+```rust
+use std::sync::Arc;
+use std::time::Duration;
+use ecat_middleware::IdempotencyLayer;
+
+// Defaults: Idempotency-Key header, POST/PUT/PATCH/DELETE, completed TTL 24h, lease 30s, body cap 1 MiB
+let layer = IdempotencyLayer::new()
+    .with_completed_ttl(Duration::from_secs(3600))
+    .with_lease_ttl(Duration::from_secs(15));
+// Redis store (feature "redis"):
+// IdempotencyLayer::new().with_store(Arc::new(RedisIdempotencyStore::connect(url).await?))
+let app = Router::new().route("/orders", post(create_order)).layer(layer);
+```
+
+- The first request with a key atomically claims it (owner token + request fingerprint),
+  runs the inner service, and stores status, safe headers, and body; duplicates replay the
+  stored response with `Idempotency-Replayed: true` without invoking the handler.
+- A duplicate while the first request is in progress gets `409 Conflict` plus `Retry-After`;
+  the same key with a different fingerprint (`method path?query`) gets `409`; responses over
+  `max_body_bytes` are streamed through uncached and release the claim.
+- Cancelling or panicking the first request drops a guard that releases the claim; stale
+  in-progress claims can be atomically taken over after lease expiry, and a late
+  complete/release from the old owner fails the owner-token check.
+- The memory store is bounded with periodic expiry; the Redis store (`redis` feature) uses
+  atomic Lua scripts with a 2s command timeout and fails closed.
+
+## 5. MySQL 8.4 / 9 and compatibility
 
 - Replication status uses `SHOW REPLICA STATUS`; 8.4/9 use `SHOW BINARY LOG STATUS` instead of
   the 8.0-only `SHOW MASTER STATUS`.
@@ -300,7 +419,7 @@ idempotent and the handle is cheap to clone.
 - Proxy auth, TLS, Helm/compose, real XA, cold stores, and the backup drill remain live gates;
   offline tests do not claim they passed.
 
-## 5. Known limitations
+## 6. Known limitations
 
 - The migration executor moves scalar columns only: backfill/verify/cutover reject BLOB/BYTEA
   sources. SQLite is checked by declared type, so a blob value stored in a column with
@@ -325,12 +444,34 @@ idempotent and the handle is cheap to clone.
   branches; do not put a load-balanced proxy in front of an XA participant unless it
   guarantees session/server affinity for XA RECOVER and the prepared XID; otherwise an
   empty in-doubt list is not conclusive.
+- The physical-table rewriter is lexical, not a full SQL parser: it replaces identifiers
+  byte-equal to the logical table name (case-sensitive), so same-named columns/aliases/
+  functions are rewritten too; `#` comments and MySQL non-ANSI double-quoted strings are not
+  recognized; malformed quotes/comments fail closed. The migration executor fails closed on
+  physical-table overrides; inside a transaction, a rewrite failure on the second statement
+  of `execute_then_query` happens after the first executed, so callers must roll back.
+- Cache protection (`ecat-data-redis`): when the distributed lock cannot be acquired/errors,
+  loading falls back to a direct load, so duplicate loads are possible; async release on drop
+  needs a Tokio runtime, otherwise the lock TTL (capped at 60s) expires it; `BloomFilter` is
+  single-process memory that callers must keep in sync with the source; negative entries live
+  under a reserved NUL-prefixed key namespace.
+- HTTP idempotency (`ecat-middleware`): the fingerprint is `method + path?query` only and
+  does not hash the request body (to keep streaming bodies untouched), so the same key with a
+  different body is not detected; only responses up to `max_body_bytes` are cached (larger
+  bodies stream through uncached); only UTF-8 headers are stored; Redis Lua scripts are
+  covered by unit/fake-RESP tests, not a live Redis.
+- Transaction timeout semantics (`ecat-data` / `ecat-data-sqlx` / `ecat-data-mssql`): a
+  statement timeout inside a transaction immediately drops the underlying transaction and
+  marks it poisoned, so later statements and commit/rollback all return errors (commit never
+  returns `Ok`); cancelling `commit().await` mid-flight leaves the server-side outcome
+  inherently unknown and the wrapper cannot resolve it.
+- Saga leases (`ecat-saga`): the heartbeat renews every `lease_timeout / 3`; the same guard
+  covers compensation structurally (no dedicated blocking-compensation test); lease tests use
+  short real durations (100/80ms class) rather than paused time.
 - `ecat-tier` ClickHouse auth supports only Basic Auth; the username/password pair is
   all-or-nothing (empty values count as unset; a lone non-empty variable is rejected).
 
 ## Related
 
-- [Design](superpowers/specs/2026-10-24-data-layer-scaleout-design.md)
-- [Implementation plan](superpowers/plans/2026-10-24-data-layer-scaleout.md)
 - [API reference](api.md)
 - [Database config tutorial](database-config-tutorial.md)

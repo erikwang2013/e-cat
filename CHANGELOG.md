@@ -1,5 +1,65 @@
 # Changelog
 
+## [12.0.0] — 2026-12-28
+
+### Breaking
+
+- `SagaStateStore` 新增必需方法 `renew_claim(saga_id, owner)`（按 owner 刷新租约）；
+  自定义状态存储实现需补上。`Saga::{run, resume}` 在持有期间自动心跳续租。
+- `ShardEndpoint` 新增 `physical_table: Option<String>`（serde 默认，配置兼容）；
+  直接以结构体字面量构造 `ShardEndpoint` 的下游需补字段。`proxy` 模式禁止该覆盖。
+- 事务内语句超时立即丢弃底层事务并标记 poisoned（`ecat-data` / `ecat-data-sqlx` /
+  `ecat-data-mssql`）：之后语句与 `commit`/`rollback` 均返回错误，`commit` 不再可能
+  在 poisoned 事务上返回 `Ok`；poisoned 事务 Drop 不再计入 `TRANSACTIONS_LEAKED`。
+- `ecat-data-redis` 的 `CacheProtection` 拒绝以 `NULL_KEY_PREFIX`（NUL 前缀）开头的用户 key。
+
+### Added
+
+- **Redis 缓存三大问题防护（ecat-data-redis）**：`CacheProtection`（`new` / `with_lock` /
+  `get_or_load`）、`ProtectConfig`、`jitter_ttl`、`BloomFilter`。负缓存防空值穿透（独立
+  前缀键与 `null_ttl`）；单进程 singleflight + 可选 `DistributedLock` 跨进程互斥重建
+  防击穿；`jitter_ttl` 向下抖动防雪崩；支持任意 `Cache` 实现与 `RedisLock`。
+- **HTTP 请求幂等（ecat-middleware）**：`IdempotencyLayer`（可配置头名、方法与 TTL、
+  响应体上限、注入 store）、`IdempotencyStore`、`MemoryIdempotencyStore`、
+  `RedisIdempotencyStore`（`redis` feature）。支持完成响应重放
+  （`Idempotency-Replayed: true`）、执行中重复 409 + `Retry-After`、指纹不一致 409、
+  取消/panic 释放占位、陈旧租约接管与 owner fencing。
+- **分库分表物理表映射（ecat-data-sharding）**：`ShardEndpoint::physical_table` 与
+  token 感知 SQL 表名改写器，覆盖 `KeyedClient` 六个方法、`transaction()` 语句、
+  `scatter`（按分片改写）与 `DualWrite`；`proxy` 模式禁止覆盖；迁移执行器对物理表
+  覆盖 fail closed。
+- **跨分片 XA 事务辅助（ecat-data-sharding，feature `2pc`）**：
+  `ShardRouter::begin_xa` 按 keys 命中的去重分片开启分支，`ShardXaTx::{id,
+  execute_for_key, commit, rollback}` 在单条写语句上应用物理表改写；`ShardXaError`。
+- **Saga 长步骤租约心跳（ecat-saga）**：`run`/`resume` 认领后按 `lease_timeout / 3`
+  周期调用 `renew_claim`（只刷新 `updated_at`，不推进 `version`；租约为 0 禁用），
+  RAII 守卫在结束/报错/panic/取消时中止心跳。
+- **事务超时 fail-closed**：`Transaction` 状态机区分 Placeholder / Active / Poisoned；
+  SQLx 与 MSSQL 事务在超时时丢弃底层连接/事务，由驱动或连接池回滚，杜绝不确定状态下
+  继续执行或静默提交成功。
+
+### Changed
+
+- `DualWrite` 的物理同一性要求同一客户端 `Arc` 且物理表映射一致。
+- `ecat-middleware` 新增直接依赖 `bytes`、`futures-core`、`serde`；`ecat-data-redis`
+  `tokio` 启用 `sync`/`rt`；`ecat-saga` 启用 `rt`；`ecat-data-sharding` 新增可选依赖
+  `ecat-data-2pc`（`2pc` feature）。
+- `ecat-data-redis/src/ratelimit` 之外无行为变更；`ecat-middleware` Redis 限流测试改为
+  连接本地不可用端口，避免离线环境 DNS 挂起。
+
+### Fixed
+
+- 请求中断后的单库事务回滚路径补充确定性测试（取消持事务的 future 会回滚未提交写入）；
+  超时事务不再可能继续执行或静默 commit。
+- Saga 长步骤/补偿执行期间不再因租约到期被并发 `resume` 抢占执行权。
+- 请求重试/响应丢失场景下写接口可通过幂等键避免重复执行并重放原响应。
+
+### Docs / Site
+
+- 更新 `docs/data-layer-scaleout.md` / `.en.md`、`docs/api.md`、README（中英）、
+  `docs/dependency-cve-tracking.md`（含 12 份 i18n）与性能文档到 12.0.0；
+- 站点版本号、时间线、版本日志、功能卡片、社交预览同步到 12.0.0。
+
 ## [11.0.0] — 2026-12-28
 
 ### Breaking

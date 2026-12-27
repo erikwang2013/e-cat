@@ -91,7 +91,7 @@ Ecat中文名：一只猫
 - **API-first**：Protobuf 定义 API、错误码、元数据；prost + tonic-prost-build 代码生成
 - **双协议支持**：HTTP（axum）和 gRPC（tonic）共用同一套 tower::Layer 中间件
 - **可插拔架构**：Registry、Config、Logging、Encoding 全部通过 trait 抽象，默认提供生产可用实现
-- **中间件体系**：内置 Recovery、Tracing、Logging、Timeout、RateLimit、Security、CircuitBreaker、MetricsLayer、RetryLayer、ValidateLayer、CORS（cors feature）；通过 tower::ServiceBuilder 组合
+- **中间件体系**：内置 Recovery、Tracing、Logging、Timeout、RateLimit、Security、CircuitBreaker、MetricsLayer、RetryLayer、ValidateLayer、IdempotencyLayer、CORS（cors feature）；通过 tower::ServiceBuilder 组合
 - **应用生命周期**：Builder 模式构建 App，多 Server 并发启动，SIGTERM/SIGINT 信号处理，start/stop 生命周期钩子
 - **类型安全**：基于 protobuf 的错误码体系，编译期 HTTP 状态码映射
 - **可观测性**：tracing + Prometheus + Health 端点（/health、/ready）
@@ -103,7 +103,8 @@ Ecat中文名：一只猫
 - **gRPC 客户端**：GrpcClient 集成服务发现与负载均衡
 - **多协议**：HTTP、gRPC、WebSocket、GraphQL 统一路由
 - **多数据源**：RDBMS（SQLite/PG/MySQL/TiDB/SQL Server/Doris/StarRocks）、缓存（Redis/Memcached）、搜索（OpenSearch/Elasticsearch）、图（Neo4j/NebulaGraph/ArangoDB）、时序（InfluxDB/IoTDB/QuestDB/TDengine）、文档（MongoDB）、宽列（HBase/Cassandra）、对象存储（S3/MinIO/HDFS）、OLAP/湖仓（ClickHouse/Trino/Druid/Kylin/Spark/Flink/Hive/Iceberg/Delta Sharing/Hudi/Paimon）
-- **数据层横向扩展**：分库分表（ShardRouter / scatter / Snowflake / outbox）、冷热分层（ArchiveJob / TieredQuery / ClickHouse / S3）、分片迁移、Saga、opt-in XA 2PC、fencing lock、Consul/etcd 拓扑与 Redis 共享池；全部按 feature 接入且默认关闭（详见[数据层横向扩展指南](docs/data-layer-scaleout.md)）
+- **数据层横向扩展**：分库分表（ShardRouter / scatter / Snowflake / outbox，client 模式支持物理表名映射）、冷热分层（ArchiveJob / TieredQuery / ClickHouse / S3）、分片迁移、Saga（租约心跳）、opt-in XA 2PC（含跨分片 `begin_xa` 辅助）、fencing lock、Consul/etcd 拓扑与 Redis 共享池；全部按 feature 接入且默认关闭（详见[数据层横向扩展指南](docs/data-layer-scaleout.md)）
+- **缓存防护与请求幂等**：`CacheProtection` 提供负缓存（穿透）、singleflight + Redis 互斥重建（击穿）、TTL 抖动（雪崩）；`IdempotencyLayer` 按 `Idempotency-Key` 去重、并发 409、完成响应重放与取消释放（内存 / Redis 存储）
 
 ### Kratos 概念映射
 
@@ -209,11 +210,12 @@ Ecat中文名：一只猫
 
 | 能力 | 入口 | 关键 API / 说明 |
 |---|---|---|
-| 分库分表 | `ecat-data-sharding` | `ShardRouter::for_key` 绑定分片；`scatter` 跨分片归并；Snowflake 全局 ID；outbox/relay |
+| 分库分表 | `ecat-data-sharding` | `ShardRouter::for_key` 绑定分片；`scatter` 跨分片归并；client 模式 `physical_table` 物理表映射与 SQL 改写；Snowflake 全局 ID；outbox/relay |
 | 冷热分层 | `ecat-data-tiering` | `ArchiveJob` + `ColdSink`（ClickHouse/S3）；`TieredQuery` 跨边界查询；`ecat-tier` CLI |
 | 分片迁移 | `migrate` feature | `ShardPlan::diff` → backfill → verify → cutover → rollback；XOR checksum 不一致不切流 |
-| 分布式一致性 | `ecat-lock` / `ecat-saga` / `ecat-data-2pc` | fencing token、Saga 逆序补偿、opt-in XA 2PC（仅 MySQL/PostgreSQL） |
-| 拓扑与连接 | `consul` / `etcd` / `redis` | Consul/etcd 远程拓扑 watch；`RedisPool` 共享 cache+lock 连接池 |
+| 分布式一致性 | `ecat-lock` / `ecat-saga` / `ecat-data-2pc` / `ecat-data-sharding` | fencing token、Saga 逆序补偿 + 租约心跳、opt-in XA 2PC（仅 MySQL/PostgreSQL）、跨分片 `begin_xa`（feature `2pc`） |
+| 拓扑与连接 | `consul` / `etcd` / `redis` | Consul/etcd 远程拓扑 watch；`RedisPool` 共享 cache+lock 连接池；`CacheProtection` 缓存三大问题防护 |
+| 请求幂等 | `ecat-middleware` | `IdempotencyLayer`：幂等键去重、完成响应重放、并发 409、取消释放；内存 / Redis 存储 |
 | 生命周期 | `ecat` 的 `worker` feature | `AppBuilder::background_worker` 启动/停机接线 |
 
 MySQL 目标版本为 8.4 LTS / 9.x；代理模式与客户端直连模式都保留。完整配置、代码示例、live gate
@@ -558,6 +560,10 @@ let validate = ValidateLayer::from_fn(|req: &http::Request<axum::body::Body>| {
 // CORS：ecat-middleware 需启用 "cors" feature
 use ecat_middleware::{CorsLayer, AllowOrigin};
 let cors = CorsLayer::new().allow_origin(AllowOrigin::any());
+
+// 幂等：按 Idempotency-Key 去重并重放完成响应；重复请求 409；取消/panic 自动释放占位
+use ecat_middleware::IdempotencyLayer;
+let idempotency = IdempotencyLayer::new(); // 可用 with_store 接 RedisIdempotencyStore（feature "redis"）
 ```
 
 ### 错误处理
@@ -611,6 +617,11 @@ fn get_user(id: u64) -> Result<User, Error> {
 - **`join` 的表名与 ON 条件不做白名单校验（ecat-orm）**：`join(table, on)` 收的是字符串，字符串里没有类型信息；与 `filter_raw` 同一信任边界。
 - **分片迁移（ecat-data-sharding）**：只搬移标量列，BLOB/BYTEA 在回填/校验/切流前即 fail-closed（元数据不可读同样拒绝）；hash 变更是“回填 + `DualWrite`”，物理同一性只认同一客户端 `Arc`，同名但客户端不同默认报错，须显式 `assume_distinct()`（两边都写，要求 SQL 幂等/可重放）或 `assume_same()`（只写主拓扑）；镜像失败时主写已提交，必须通过 `mirror_client()` 重放同一语句，不能用 `DualWriteClient` 重试；主写与镜像写不在同一事务内，崩溃窗口仍需 `verify()` 对账；`rollback` 只恢复路由，不反向搬数据。
 - **opt-in 2PC（ecat-data-2pc）**：仅 MySQL/PostgreSQL；协调器数据库是单点，生产需外部 HA；恢复先按 participant `xa_recover` 的 in-doubt 列表交叉核对（仅 `prepared`/`committing`，`xa_recover` 失败时回退日志重放），`rolling_back`/`started` 一律按日志重放；恢复只应在启动时、开始接受 2PC 工作之前调用（或确认本进程没有 active 2PC 事务），不要在服务进程中周期调用——否则会回滚本进程活跃的 `started` 分支（崩溃进程的分支由数据库在连接断开时回滚）；每个 participant 的 pool 必须固定到持有其分支的单台服务器，不要在 XA participant 前放负载均衡代理，除非它保证 XA RECOVER 与 prepared XID 的会话/服务器亲和性；否则交叉核对的空列表结论不可信。2PC 假设同一协调库同一时刻只有一个写入者；恢复不得与仍持有活跃分支的进程并发，多实例需外部 leader/owner 租约。
+- **分表物理名改写（ecat-data-sharding）**：`physical_table` 由词法级改写器处理，只替换与逻辑表名逐字节相等的标识符（同名列/别名也会被改），不是完整 SQL 解析器；迁移执行器对物理表覆盖 fail closed；事务内 `execute_then_query` 第二条语句改写失败时第一条已执行，需调用方回滚。
+- **缓存防护（ecat-data-redis）**：`CacheProtection` 跨进程锁降级/超时会回退直连回源（可能重复回源），Drop 时异步释放需 Tokio runtime，否则等锁 TTL（上限 60s）；`BloomFilter` 为单进程结构；负缓存键使用 NUL 前缀隔离，`null_ttl=0` 关闭负缓存。
+- **HTTP 幂等（ecat-middleware）**：请求指纹仅为 `method + path?query`（不对 body 哈希）；只缓存不超过 `max_body_bytes` 的响应体；仅保存 UTF-8 响应头；Redis 存储 Lua 脚本未在真实 Redis 上演练。
+- **事务超时（ecat-data / ecat-data-sqlx / ecat-data-mssql）**：事务内语句超时会立即丢弃底层事务并标记 poisoned，后续操作与 commit/rollback 均报错；`commit().await` 中途取消的服务端结果仍不可知。
+- **Saga 租约（ecat-saga）**：`run`/`resume` 按 `lease_timeout/3` 心跳续租，`with_lease_timeout(0)` 禁用；补偿路径由同一守卫覆盖（无独立阻塞补偿测试）。
 - **冷层 CLI（ecat-data-tiering）**：冷后端连接通过环境变量配置；ClickHouse Basic Auth 需同时设置 `ECAT_CLICKHOUSE_USERNAME` 与 `ECAT_CLICKHOUSE_PASSWORD`（空值视为未设置），只设置一个非空变量会报配置错误；readiness 的冷层探针与归档滞后状态查询各有独立的 `probe_timeout` 预算（最坏约 2×），不是共用。
 
 ## 设计目标

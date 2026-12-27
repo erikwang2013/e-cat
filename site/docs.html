@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ecat 安装与使用 | Rust 微服务框架文档</title>
 <meta name="description" content="安装 ecat-cli，创建服务，组合中间件，连接 34 个数据平台、编排 4 个工作流引擎，使用 ORM，并查阅分库分表/冷热分层、全链路性能基准、技术栈、Kratos 映射与已知限制。">
-<meta name="keywords" content="Ecat 安装,ecat-cli,Rust 微服务,ORM,数据平台,Trino,Flink,HBase,Cassandra,Iceberg,Delta Sharing,工作流,分库分表,冷热分层,性能基准,中间件,Kratos">
+<meta name="keywords" content="Ecat 安装,ecat-cli,Rust 微服务,ORM,数据平台,Trino,Flink,HBase,Cassandra,Iceberg,Delta Sharing,工作流,分库分表,冷热分层,缓存防护,幂等,性能基准,中间件,Kratos">
 <meta name="theme-color" content="#0a0e13">
 <meta name="color-scheme" content="dark">
 <meta name="robots" content="index,follow,max-snippet:-1,max-image-preview:large,max-video-preview:-1">
@@ -48,7 +48,7 @@
   "@graph": [
     {"@type":"WebSite","@id":"https://e-cat.erik.xyz/#website","url":"https://e-cat.erik.xyz/","name":"一只猫 Ecat","alternateName":"Ecat","description":"Ecat 是对标 Kratos v3 的 Rust 微服务框架：API-first，HTTP 与 gRPC 共享 tower 中间件，74 个 crate，34 个数据平台，内置 ORM。","inLanguage":"zh-CN","publisher":{"@id":"https://e-cat.erik.xyz/#person"}},
     {"@type":"Person","@id":"https://e-cat.erik.xyz/#person","name":"erik","url":"https://erik.xyz","email":"erik@erik.xyz","sameAs":["https://github.com/erikwang2013"]},
-    {"@type":"SoftwareSourceCode","@id":"https://e-cat.erik.xyz/#software","name":"Ecat","alternateName":"一只猫","description":"API-first Rust 微服务框架，HTTP 与 gRPC 共享 tower 中间件，支持分库分表、冷热分层与 opt-in 2PC。","url":"https://e-cat.erik.xyz/","codeRepository":"https://github.com/erikwang2013/e-cat","programmingLanguage":{"@type":"ComputerLanguage","name":"Rust"},"license":"https://www.apache.org/licenses/LICENSE-2.0","version":"11.0.0","keywords":"Rust, microservices, Kratos, gRPC, HTTP, tower, ORM, sharding, tiering, Saga, 2PC, benchmarks","author":{"@id":"https://e-cat.erik.xyz/#person"},"sameAs":["https://crates.io/crates/ecat-cli","https://docs.rs/ecat"]},
+    {"@type":"SoftwareSourceCode","@id":"https://e-cat.erik.xyz/#software","name":"Ecat","alternateName":"一只猫","description":"API-first Rust 微服务框架，HTTP 与 gRPC 共享 tower 中间件，支持分库分表、冷热分层与 opt-in 2PC。","url":"https://e-cat.erik.xyz/","codeRepository":"https://github.com/erikwang2013/e-cat","programmingLanguage":{"@type":"ComputerLanguage","name":"Rust"},"license":"https://www.apache.org/licenses/LICENSE-2.0","version":"12.0.0","keywords":"Rust, microservices, Kratos, gRPC, HTTP, tower, ORM, sharding, tiering, Saga, 2PC, benchmarks","author":{"@id":"https://e-cat.erik.xyz/#person"},"sameAs":["https://crates.io/crates/ecat-cli","https://docs.rs/ecat"]},
     {"@type":"WebPage","@id":"https://e-cat.erik.xyz/docs.html#webpage","url":"https://e-cat.erik.xyz/docs.html","name":"Ecat 安装与使用 | Rust 微服务框架文档","description":"安装 ecat-cli，创建服务，组合中间件，连接 34 个数据平台、编排 4 个工作流引擎，使用 ORM，并查阅分库分表/冷热分层、全链路性能基准、技术栈、Kratos 映射与已知限制。","inLanguage":"zh-CN","isPartOf":{"@id":"https://e-cat.erik.xyz/#website"},"about":{"@id":"https://e-cat.erik.xyz/#software"},"datePublished":"2026-10-21","dateModified":"2026-10-29","primaryImageOfPage":{"@type":"ImageObject","url":"https://e-cat.erik.xyz/assets/img/social-preview.png","width":1280,"height":640},"breadcrumb":{"@id":"https://e-cat.erik.xyz/docs.html#breadcrumb"}},
     {"@type":"BreadcrumbList","@id":"https://e-cat.erik.xyz/docs.html#breadcrumb","itemListElement":[{"@type":"ListItem","position":1,"name":"概览","item":"https://e-cat.erik.xyz/"},{"@type":"ListItem","position":2,"name":"文档","item":"https://e-cat.erik.xyz/docs.html"}]}
   ]
@@ -253,6 +253,7 @@ helm install my-ecat ecat-deploy/helm/</code></pre>
               <li data-i18n="usage.middlewarePoint1">JWT 密钥至少 32 字节。</li>
               <li data-i18n="usage.middlewarePoint2">超时与熔断保护下游调用。</li>
               <li data-i18n="usage.middlewarePoint3">SecurityLayer 阻断高风险请求模式。</li>
+              <li data-i18n="usage.middlewarePoint4">IdempotencyLayer 按 Idempotency-Key 去重并重放完成响应。</li>
             </ul>
           </div>
           <div class="code-block">
@@ -446,6 +447,10 @@ User::update(&amp;db, &amp;got).<span class="k">await</span>?;
                 <li data-i18n="ref.limit8">分片迁移只搬移标量列，BLOB/BYTEA 在复制前即 fail-closed；hash 变更用“回填 + <code>DualWrite</code>”，同名但客户端不同须显式 <code>assume_distinct()</code>/<code>assume_same()</code>，镜像失败用 <code>mirror_client()</code> 重放；主/镜像不在同一事务内。</li>
                 <li data-i18n="ref.limit9">opt-in 2PC 仅 MySQL/PostgreSQL；协调器数据库单点且假设单写者，生产需外部 HA/leader；恢复只在启动/无活跃事务时调用，<code>xa_recover</code> 交叉核对仅限 <code>prepared</code>/<code>committing</code>，每个 participant 的 pool 必须固定到持有分支的单台服务器。</li>
                 <li data-i18n="ref.limit10">ecat-tier 冷后端通过环境变量配置，ClickHouse Basic Auth 需同时设置非空用户名与密码；冷层探针与归档滞后查询各用一份 probe_timeout（最坏约 2×）。</li>
+                <li data-i18n="ref.limit11">物理表名改写是词法级而非完整 SQL 解析器（同名标识符都会被改写）；迁移执行器对 physical_table 覆盖 fail closed；事务内 execute_then_query 第二条改写失败需调用方回滚。</li>
+                <li data-i18n="ref.limit12">CacheProtection 跨进程锁降级/超时会直连回源（可能重复回源），取消时异步释放需 Tokio runtime，BloomFilter 为单进程结构。</li>
+                <li data-i18n="ref.limit13">IdempotencyLayer 的请求指纹仅含 method + path?query（不对 body 哈希）；超过响应体上限不缓存；仅保存 UTF-8 响应头；Redis 存储未在真实 Redis 上演练。</li>
+                <li data-i18n="ref.limit14">事务内语句超时会立即丢弃底层事务并标记 poisoned，后续操作与 commit/rollback 报错；commit().await 中途取消的服务端结果不可知。</li>
               </ul>
             </div>
           </div>
@@ -458,13 +463,13 @@ User::update(&amp;db, &amp;got).<span class="k">await</span>?;
     <div class="shell">
       <div class="section-head reveal">
         <h2 data-i18n="scale.title">数据层横向扩展（7.2.0）</h2>
-        <p data-i18n="scale.lead">分库分表、冷热分层、迁移、Saga/2PC、fencing 与共享 Redis 池。全部通过新 crate / feature 接入，既有单机接口与配置不变。</p>
+        <p data-i18n="scale.lead">分库分表（物理表映射）、冷热分层、迁移、Saga/2PC、缓存防护与共享 Redis 池。全部通过新 crate / feature 接入，既有单机接口与配置不变。</p>
       </div>
       <div class="bento">
         <article class="bento-cell span-6 reveal">
           <div class="bento-head"><span class="bento-icon"><svg class="icon" aria-hidden="true"><use href="assets/icons/sprite.svg#i-database"></use></svg></span><h3 data-i18n="scale.card1Title">分库分表</h3></div>
-          <p data-i18n="scale.card1Desc">ShardCatalog / ShardRouter 按请求绑定分片；scatter 跨分片归并；Snowflake 全局 ID；outbox/relay 幂等投递；代理与客户端直连两种模式。</p>
-          <div class="bento-list"><span class="chip chip--accent">ShardRouter</span><span class="chip chip--accent">for_key</span><span class="chip chip--accent">scatter</span><span class="chip chip--accent">Snowflake</span><span class="chip chip--accent">Outbox</span></div>
+          <p data-i18n="scale.card1Desc">ShardCatalog / ShardRouter 按请求绑定分片；client 模式 physical_table 物理表映射与 SQL 改写；scatter 跨分片归并；Snowflake 全局 ID；outbox/relay 幂等投递；代理与客户端直连两种模式。</p>
+          <div class="bento-list"><span class="chip chip--accent">ShardRouter</span><span class="chip chip--accent">physical_table</span><span class="chip chip--accent">for_key</span><span class="chip chip--accent">scatter</span><span class="chip chip--accent">Snowflake</span><span class="chip chip--accent">Outbox</span></div>
         </article>
         <article class="bento-cell span-6 reveal">
           <div class="bento-head"><span class="bento-icon"><svg class="icon" aria-hidden="true"><use href="assets/icons/sprite.svg#i-stack-2"></use></svg></span><h3 data-i18n="scale.card2Title">冷热分层</h3></div>
@@ -473,13 +478,13 @@ User::update(&amp;db, &amp;got).<span class="k">await</span>?;
         </article>
         <article class="bento-cell span-6 reveal">
           <div class="bento-head"><span class="bento-icon"><svg class="icon" aria-hidden="true"><use href="assets/icons/sprite.svg#i-shield"></use></svg></span><h3 data-i18n="scale.card3Title">分布式一致性</h3></div>
-          <p data-i18n="scale.card3Desc">FencedLock 单调 fencing；Saga 逆序补偿与 resume；opt-in XA 2PC（仅 MySQL/PostgreSQL）；分片迁移 backfill → verify → cutover → rollback。</p>
+          <p data-i18n="scale.card3Desc">FencedLock 单调 fencing；Saga 逆序补偿、resume 与租约心跳；opt-in XA 2PC（仅 MySQL/PostgreSQL）与分片 begin_xa 辅助；分片迁移 backfill → verify → cutover → rollback。</p>
           <div class="bento-list"><span class="chip">FencedLock</span><span class="chip">Saga</span><span class="chip">XA 2PC</span><span class="chip">Migration</span></div>
         </article>
         <article class="bento-cell span-6 reveal">
           <div class="bento-head"><span class="bento-icon"><svg class="icon" aria-hidden="true"><use href="assets/icons/sprite.svg#i-activity"></use></svg></span><h3 data-i18n="scale.card4Title">连接与运维</h3></div>
-          <p data-i18n="scale.card4Desc">RedisPool 共享 cache+lock 连接；Consul/etcd 远程拓扑 watch；AppBuilder background_worker；分片/冷层/outbox/归档健康探针与备份演练。</p>
-          <div class="bento-list"><span class="chip">RedisPool</span><span class="chip">Consul / etcd</span><span class="chip">Worker</span><span class="chip">Backup drill</span></div>
+          <p data-i18n="scale.card4Desc">RedisPool 共享 cache+lock 连接；CacheProtection 防穿透/击穿/雪崩；Consul/etcd 远程拓扑 watch；AppBuilder background_worker；分片/冷层/outbox/归档健康探针与备份演练。</p>
+          <div class="bento-list"><span class="chip">RedisPool</span><span class="chip chip--accent">CacheProtection</span><span class="chip">Consul / etcd</span><span class="chip">Worker</span><span class="chip">Backup drill</span></div>
         </article>
       </div>
       <div class="code-block reveal" style="margin-top:2rem">
@@ -508,7 +513,7 @@ tiering:
     <div class="shell">
       <div class="section-head reveal">
         <h2 data-i18n="perf.title">全链路性能基准（7.3.0）</h2>
-        <p data-i18n="perf.docsLead">最终合并运行：HTTP 与 gRPC 在同一进程，8 并发、每轮 10,000 请求、5 轮；读路径为一条主键 SELECT + 一条 Redis GET，本机 loopback，不是生产承诺。表中为 7.3.0 基准；9.0.0 / 10.0.0 / 11.0.0 无性能改动，未重跑。</p>
+        <p data-i18n="perf.docsLead">最终合并运行：HTTP 与 gRPC 在同一进程，8 并发、每轮 10,000 请求、5 轮；读路径为一条主键 SELECT + 一条 Redis GET，本机 loopback，不是生产承诺。表中为 7.3.0 基准；9.0.0 / 10.0.0 / 11.0.0 / 12.0.0 无性能改动，未重跑。</p>
       </div>
       <div class="reveal">
         <div class="perf-table-wrap">
