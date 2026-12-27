@@ -27,11 +27,11 @@ tracing.workspace = true
 # 可选：`health` feature 的 readyz 探针；默认不进依赖树。
 ecat-health = { workspace = true, optional = true }
 # 可选：远程拓扑源复用 ConsulConfigSource / EtcdConfigSource。
-ecat-config-remote = { version = "11.0.0", path = "../ecat-config-remote", optional = true }
+ecat-config-remote = { version = "12.0.0", path = "../ecat-config-remote", optional = true }
 # 可选：迁移单执行者的 fencing token。ecat-lock 不在 workspace.dependencies 表内。
-ecat-lock = { version = "11.0.0", path = "../ecat-lock", optional = true }
+ecat-lock = { version = "12.0.0", path = "../ecat-lock", optional = true }
 # 可选：跨分片 XA 2PC 辅助。只需通用 XA traits，不启用 sqlx 参与者。
-ecat-data-2pc = { version = "11.0.0", path = "../ecat-data-2pc", default-features = false, optional = true }
+ecat-data-2pc = { version = "12.0.0", path = "../ecat-data-2pc", default-features = false, optional = true }
 
 [features]
 health = ["dep:ecat-health"]
