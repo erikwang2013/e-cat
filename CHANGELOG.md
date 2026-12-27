@@ -1,5 +1,99 @@
 # Changelog
 
+## [11.0.0] — 2026-12-28
+
+### Breaking
+
+- 移除 `ecat-encoding` crate（无 crate 依赖，`Codec` 对 Protobuf 恒返回错误）：
+  workspace、`Cargo.lock` 与 14 份 README 目录树同步删除，crate 总数 75 → 74。
+- 带状态的 HTTP 中间件（`ecat-middleware`、`ecat-auth`、`ecat-security`、
+  `ecat-circuit-breaker`）的 Service 统一为 `Error = Infallible`、
+  `Response = axum::response::Response`：内层错误转为 500 响应，可直接挂到
+  axum 0.8 `Router::layer`。显式引用这些 Service 关联类型的下游需同步调整。
+- `EventBus::subscribe` 改为返回 `Result<(), EventBusError>`。
+- `Scheduler::every` 改为返回 `Result<(), SchedulerError>`；零间隔返回
+  `SchedulerError::ZeroInterval`。
+- `OutboxStore::{mark_done, mark_failed}` 增加 `attempts` / `claimed_at` 认领参数，
+  返回 `bool`；`OutboxStatus` 新增 `Dead`。
+- `SagaStateStore` trait 改为 `create` / `save_if_version` / `claim`（乐观锁 +
+  owner 租约）；`SagaState` 新增 `version` / `owner` 字段。
+- `RateLimitLayer<B>` / `RateLimitService<S, B>` 默认泛型改为 `axum::body::Body`。
+- `ecat-data-tiering` 的 `TableTieringConfig::retention_days` 改为 `Option<u32>`；
+  冷层只追加、无过期清理，显式配置 `retention_days` 会被拒绝。
+
+### Added
+
+- `App::deployment()` 访问已保存的 `DeploymentConfig`；
+  `AppBuilder::shutdown_timeout` 配置整体停机超时（默认 30s）。
+- `ecat-transport-ws`：`authorize` 鉴权入口、`tls` 监听、
+  `max_message_size`（默认 1 MiB）。
+- `ecat-transport-grpc`：`max_message_size`、`concurrency_limit`、
+  `shutdown_timeout`。
+- `ecat-client`：`TlsConfig`（CA + 可选客户端证书）、
+  `GrpcClientBuilder::{tls, timeout}`。
+- `ecat-registry`：`Registration::deregister` 显式等待注销完成。
+- `ecat-circuit-breaker`：`Breaker::call_classified`，由调用方判定哪些错误计入失败。
+- `ecat-security`：`with_scanner`、`blocked_attack_types` 可配置拦截类别。
+- `ecat-data-sharding`：`OutboxStore::{append_with, with_max_attempts}`。
+- `ecat-data-2pc` / `ecat-saga`：`with_lease_timeout` 配置租约超时。
+
+### Fixed
+
+- **核心与 HTTP**：App 任一 server 失败/panic/意外退出即返回错误；停机先停
+  server、逐个执行 stop 钩子并记录错误，受 `shutdown_timeout` 约束。HTTP
+  `ConnectInfo` 真实注入；`/metrics` 仅在 feature 启用时挂载，路径标签默认
+  归一化数字/UUID 并设 1024 上限；WebSocket 增加鉴权/TLS/上限/停机关闭；
+  gRPC 增加消息与并发上限和排空超时。
+- **中间件与安全**：限流改用 `Duration` 窗口、先检查再调用内层、按 `ConnectInfo`
+  或最右 XFF 取键、Redis 毫秒 `PEXPIRE`、内存存储容量上限；JWT 显式校验
+  `iss`/`aud`（拒绝 `null`/数字、支持数组）、`require_claims` 支持 `exp`/`iat`；
+  OAuth2 内省缓存在命中时检查 `exp` 并统一 claims；安全扫描默认低误报类别、
+  归一化编码、header 名参与匹配、先查 header 再读体（默认 1 MiB）；健康检查
+  `with_check` 不再 panic，单项 5 秒超时。
+- **熔断**：按调用发起时的角色迁移状态（修复半开被陈旧在飞结果误判）；
+  `sanitize_config` 修正 0 探测名额/0 窗口/NaN，保留 `failure_ratio > 1.0`
+  的「永不触发」约定；`CircuitBreakerLayer` 共享同一 `Arc<Breaker>`；数据层
+  只把 `Connection`/`Timeout` 计入失败，`Database` 错误透传。
+- **SQLx 与 ORM**：Postgres 按目标类型绑定（时间/数值/NULL、`u64` 精度）、
+  MySQL BLOB 不再 base64 损伤、按列下标解码（修复 JOIN 同名列取错值）；
+  迁移拒绝重复版本并持锁/同事务执行；仅 OFFSET 时按方言补 `LIMIT`；
+  批处理进事务并按 SQLite 变量上限拆分；`Eq/Ne Null` 转 `IS NULL`/`IS NOT NULL`；
+  关联查询遵守目标软删除；事务提交失败不再误报泄漏。
+- **注册/配置/客户端/可观测**：etcd 每实例 UUID key、精确删除与 keepalive
+  撤销、HTTP 状态检查与端点故障转移；Consul 注册写入 `https`/`version` tags、
+  超时与 Debug 脱敏；远程配置 404 视为空配置、watch 出错重置 index、前缀按
+  `/` 边界、带 token 拒绝非 loopback 明文 http；Header 版本路由真实分发
+  （重叠路由不再 panic）；tracing span 跨 await 正确归属、初始化幂等；
+  客户端连接失败跨端点故障切换与冷却、`join_url` 拒绝 `//`/绝对 URL、
+  gRPC 支持 TLS 与超时。
+- **数据适配器**：MongoDB/NATS/MQTT 配置的 TLS 真正生效；RabbitMQ 手动 ack +
+  prefetch + 独立 consumer tag；Kafka 手动提交 offset 防止预取消息被提前确认；
+  Neo4j 将 HTTP 200 的 `errors` 数组作为错误返回；InfluxDB 请求
+  `Accept: application/json` 并转义换行；S3 以 URL 解析 host 与路径前缀并脱敏
+  endpoint 凭据；memcached 拒绝未知配置字段；MSSQL 错误脱敏；Trino/Flink/HBase
+  `nextUri`/Location 同源校验；ClickHouse 检查 HTTP 状态；Hadoop 跟随 201 二次
+  跳转并隐藏 delegation token；IoTDB 拒绝缺失时间戳/标签；Spark 保持列序；
+  工作流拒绝非 loopback 明文 http、脱敏凭据、Azkaban cancel 改 POST、
+  DolphinScheduler 可配时区。
+- **分布式原语**：分片迁移清理复用源分片的越界残留并校验越界行、迁移流程
+  统一持 fence、cutover 拒绝外部 catalog、阶段更新条件化；outbox `append_with`
+  进入业务事务、认领 token fencing 与死信上限；Snowflake 首次取号等时钟推进；
+  Redis 锁释放校验持有者；2PC 加协调者租约/心跳、unknown-xid 需 `xa_recover`
+  确认、失败路径与 Drop 清理 pinned 连接；Saga 乐观锁/owner 认领、补偿失败可
+  续跑、重复步骤名校验；EventBus 订阅加锁防竞态并监督重连；Scheduler 使用
+  `Delay` 补拍策略、panic 隔离；冷热分层 DROP 前按内容校验和+回读冷层确认、
+  CLI 强制 fenced lock 并续租、状态条件更新、sink 幂等、冷热查询边界修正。
+- **部署与发布链路**：helloworld 增加 `/ready`；Docker 非 root + `--locked`；
+  Helm readiness/securityContext/required Secret/HPA/PVC；发布脚本记录失败并
+  退出非 0；GitHub/GitLab CI 增加 `--locked`、strict clippy 门禁。
+
+### Build
+
+- `Cargo.lock` 反映新的依赖边（`ecat-circuit-breaker` 引入 `axum`、
+  `ecat-transport-grpc`/`ws` 引入 TLS 相关依赖等）；未新增外部依赖版本。
+- 各修复均有回归测试；全 workspace `cargo check --offline --locked` 与
+  `cargo fmt --all -- --check` 通过。
+
 ## [10.0.0] — 2026-11-07
 
 ### Breaking

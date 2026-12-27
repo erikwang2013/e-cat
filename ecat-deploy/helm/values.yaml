@@ -10,7 +10,7 @@ nodeId:
 
 image:
   repository: ecat-app
-  tag: "10.0.0"
+  tag: "11.0.0"
   pullPolicy: IfNotPresent
 
 mysql:
