@@ -606,8 +606,6 @@ prost হল Rust কমিউনিটিতে সবচেয়ে ব্য
 
 ## ডিজাইন ডকুমেন্ট
 
-- [ডিজাইন স্পেক](../../../docs/superpowers/specs/2026-07-29-ecat-framework-design.md)
-- [ইমপ্লিমেন্টেশন প্ল্যান](../../../docs/superpowers/plans/2026-07-29-ecat-framework.md)
 - [ইকোসিস্টেম প্ল্যান v1](ecosystem-plan.md)（সম্পন্ন）
 - [ইকোসিস্টেম প্ল্যান v2](ecosystem-plan-v2.md)（সম্পন্ন）
 - [ইকোসিস্টেম প্ল্যান v3](ecosystem-plan-v3.md)（চূড়ান্ত মূল্যায়ন）

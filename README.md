@@ -416,7 +416,6 @@ e-cat/
 ├── ecat-mq-rabbitmq/           # RabbitMQ 消息后端
 ├── ecat-mq-mqtt/               # MQTT 消息后端
 ├── ecat-mq-nats/               # NATS 消息后端
-├── site/                       # 静态站（index/docs/changelog/pet）
 ├── config/                     # 配置示例文件
 ├── docs/                       # 设计文档与生态规划
 └── examples/                   # 示例项目
@@ -642,15 +641,8 @@ prost 是 Rust 社区最广泛使用的 protobuf 实现，编译期生成类型�
 
 ## 设计文档
 
-- [设计规范](docs/superpowers/specs/2026-07-29-ecat-framework-design.md)
-- [实现计划](docs/superpowers/plans/2026-07-29-ecat-framework.md)
-- [生态规划 v1](docs/ecosystem-plan.md)（已完成）
-- [生态规划 v2](docs/ecosystem-plan-v2.md)（已完成）
-- [生态规划 v3](docs/ecosystem-plan-v3.md)（最终评估）
 - [数据层横向扩展指南](docs/data-layer-scaleout.md)
-- [数据层横向扩展设计](docs/superpowers/specs/2026-10-24-data-layer-scaleout-design.md)
 - [API 参考](docs/api.md)
-- [审计报告 r5](docs/audit-report-2026-08-01-r5.md)（2026-08-01）
 - [数据库配置教程](docs/database-config-tutorial.md)
 - [依赖 CVE 跟踪](docs/dependency-cve-tracking.md)
 - [TLS 证书认证教程](docs/tls-certificate-tutorial.md)

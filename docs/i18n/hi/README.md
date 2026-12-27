@@ -606,8 +606,6 @@ prost Rust समुदाय में सबसे व्यापक रू�
 
 ## डिज़ाइन दस्तावेज़
 
-- [डिज़ाइन विनिर्देश](../../../docs/superpowers/specs/2026-07-29-ecat-framework-design.md)
-- [कार्यान्वयन योजना](../../../docs/superpowers/plans/2026-07-29-ecat-framework.md)
 - [इकोसिस्टम योजना v1](ecosystem-plan.md)（पूर्ण）
 - [इकोसिस्टम योजना v2](ecosystem-plan-v2.md)（पूर्ण）
 - [इकोसिस्टम योजना v3](ecosystem-plan-v3.md)（अंतिम मूल्यांकन）

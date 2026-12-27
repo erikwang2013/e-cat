@@ -606,8 +606,6 @@ prost — наиболее широко используемая protobuf-реа
 
 ## Проектная документация
 
-- [Спецификация дизайна](../../../docs/superpowers/specs/2026-07-29-ecat-framework-design.md)
-- [План реализации](../../../docs/superpowers/plans/2026-07-29-ecat-framework.md)
 - [Экосистемный план v1](ecosystem-plan.md) (завершён)
 - [Экосистемный план v2](ecosystem-plan-v2.md) (завершён)
 - [Экосистемный план v3](ecosystem-plan-v3.md) (финальная оценка)

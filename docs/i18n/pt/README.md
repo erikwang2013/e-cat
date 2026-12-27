@@ -606,8 +606,6 @@ prost é a implementação de protobuf mais amplamente usada na comunidade Rust;
 
 ## Documentos de design
 
-- [设计规范](../../../docs/superpowers/specs/2026-07-29-ecat-framework-design.md)
-- [实现计划](../../../docs/superpowers/plans/2026-07-29-ecat-framework.md)
 - [Plano de ecossistema v1](ecosystem-plan.md) (concluído)
 - [Plano de ecossistema v2](ecosystem-plan-v2.md) (concluído)
 - [Plano de ecossistema v3](ecosystem-plan-v3.md) (avaliação final)

@@ -606,8 +606,6 @@ prost adalah implementasi protobuf yang paling banyak digunakan di komunitas Rus
 
 ## Dokumen Desain
 
-- [Spesifikasi Desain](../../../docs/superpowers/specs/2026-07-29-ecat-framework-design.md)
-- [Rencana Implementasi](../../../docs/superpowers/plans/2026-07-29-ecat-framework.md)
 - [Rencana Ekosistem v1](ecosystem-plan.md) (selesai)
 - [Rencana Ekosistem v2](ecosystem-plan-v2.md) (selesai)
 - [Rencana Ekosistem v3](ecosystem-plan-v3.md) (evaluasi akhir)

@@ -384,7 +384,6 @@ e-cat/
 ├── ecat-lock/                  # Distributed lock (Redis)
 ├── ecat-scheduler/             # tokio scheduled tasks
 ├── ecat-deploy/                # Docker / K8s / Helm / CI/CD
-├── site/                       # Static site (index/docs/changelog/pet)
 ├── config/                     # Example config files
 ├── docs/                       # Design docs & ecosystem plans
 └── examples/                   # Example projects
@@ -617,15 +616,8 @@ prost is the most widely used protobuf implementation in the Rust community, gen
 
 ## Documentation
 
-- [Design Spec](docs/superpowers/specs/2026-07-29-ecat-framework-design.md)
-- [Implementation Plan](docs/superpowers/plans/2026-07-29-ecat-framework.md)
-- [Ecosystem Plan v1](docs/ecosystem-plan.md) (completed)
-- [Ecosystem Plan v2](docs/ecosystem-plan-v2.md) (completed)
-- [Ecosystem Plan v3](docs/ecosystem-plan-v3.md) (final evaluation)
 - [Data-layer scale-out guide](docs/data-layer-scaleout.en.md)
-- [Data-layer scale-out design](docs/superpowers/specs/2026-10-24-data-layer-scaleout-design.md)
 - [API Reference](docs/api.md)
-- [Audit Report r5](docs/audit-report-2026-08-01-r5.md) (2026-08-01)
 - [Database Config Tutorial](docs/database-config-tutorial.md)
 - [Dependency CVE Tracking](docs/dependency-cve-tracking.md)
 - [TLS Certificate Tutorial](docs/tls-certificate-tutorial.md)

@@ -604,8 +604,6 @@ prost는 Rust 커뮤니티에서 가장 널리 사용되는 protobuf 구현으�
 
 ## 설계 문서
 
-- [설계 규격](../../../docs/superpowers/specs/2026-07-29-ecat-framework-design.md)
-- [구현 계획](../../../docs/superpowers/plans/2026-07-29-ecat-framework.md)
 - [생태계 계획 v1](ecosystem-plan.md)(완료)
 - [생태계 계획 v2](ecosystem-plan-v2.md)(완료)
 - [생태계 계획 v3](ecosystem-plan-v3.md)(최종 평가)

@@ -605,8 +605,6 @@ prost هو تنفيذ protobuf الأكثر استخدامًا في مجتمع R
 
 ## مستندات التصميم
 
-- [مواصفات التصميم](../../../docs/superpowers/specs/2026-07-29-ecat-framework-design.md)
-- [خطة التنفيذ](../../../docs/superpowers/plans/2026-07-29-ecat-framework.md)
 - [الخطة البيئية v1](ecosystem-plan.md) (مكتملة)
 - [الخطة البيئية v2](ecosystem-plan-v2.md) (مكتملة)
 - [الخطة البيئية v3](ecosystem-plan-v3.md) (التقييم النهائي)

@@ -606,8 +606,6 @@ prost ist die am weitesten verbreitete Protobuf-Implementierung in der Rust-Comm
 
 ## Designdokumente
 
-- [Designspezifikation](../../../docs/superpowers/specs/2026-07-29-ecat-framework-design.md)
-- [Implementierungsplan](../../../docs/superpowers/plans/2026-07-29-ecat-framework.md)
 - [Ökosystemplan v1](ecosystem-plan.md) (abgeschlossen)
 - [Ökosystemplan v2](ecosystem-plan-v2.md) (abgeschlossen)
 - [Ökosystemplan v3](ecosystem-plan-v3.md) (endgültige Bewertung)

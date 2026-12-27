@@ -605,8 +605,6 @@ prost は Rust コミュニティで最も広く使われている protobuf 実�
 
 ## 設計ドキュメント
 
-- [設計仕様](../../../docs/superpowers/specs/2026-07-29-ecat-framework-design.md)
-- [実装計画](../../../docs/superpowers/plans/2026-07-29-ecat-framework.md)
 - [エコシステム計画 v1](ecosystem-plan.md)（完了）
 - [エコシステム計画 v2](ecosystem-plan-v2.md)（完了）
 - [エコシステム計画 v3](ecosystem-plan-v3.md)（最終評価）
