@@ -124,12 +124,12 @@ where
 }
 
 /// `from_config` 真的接上了 timeout / 并发 / breaker 三个字段。
-/// breaker 用非默认 `failure_ratio: 1.1` 区分「接上了」与「退回默认 0.5」。
+/// breaker 用非默认 `failure_ratio: 0.9` 区分「接上了」与「退回默认 0.5」。
 #[tokio::test]
 async fn config_wires_timeout_concurrency_and_breaker() {
     let cfg: HadoopConfig = serde_json::from_str(
         r#"{"base_url":"http://127.0.0.1:1","query_timeout_secs":1,
-            "max_concurrency":3,"breaker":{"failure_ratio":1.1}}"#,
+            "max_concurrency":3,"breaker":{"failure_ratio":0.9}}"#,
     )
     .unwrap();
     let c = HadoopClient::from_config(cfg).unwrap();
@@ -142,13 +142,14 @@ async fn config_wires_timeout_concurrency_and_breaker() {
     assert_eq!(c.breaker().state(), BreakerState::Closed);
 
     let fail = || async { Err::<(), &str>("backend down") };
-    for _ in 0..5 {
+    for _ in 0..4 {
         let _ = c.breaker().call(fail).await;
     }
+    let _ = c.breaker().call(|| async { Ok::<(), &str>(()) }).await;
     assert_eq!(
         c.breaker().state(),
         BreakerState::Closed,
-        "failure_ratio: 1.1 没生效（退回了默认 0.5？）"
+        "failure_ratio: 0.9 没生效（退回了默认 0.5？4/5 失败本该开断）"
     );
     assert_eq!(c.breaker().opened_total(), 0);
 }

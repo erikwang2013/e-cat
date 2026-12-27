@@ -159,6 +159,27 @@ fn query_timeout(secs: Option<u64>) -> Option<Duration> {
 #[async_trait]
 impl TsdbClient for IotdbClient {
     async fn write(&self, points: &[DataPoint]) -> Result<(), Error> {
+        // 先验证全部点，再进壳发请求：非法输入不触发熔断、也不会写出半批数据。
+        for p in points {
+            if p.timestamp.is_none() {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "iotdb",
+                    format!("iotdb write: point {:?} has no timestamp", p.measurement),
+                ));
+            }
+            if !p.tags.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "iotdb",
+                    format!(
+                        "iotdb write: tags are not supported by insertTablet \
+                         (measurement {:?})",
+                        p.measurement
+                    ),
+                ));
+            }
+        }
         // 整个循环**一个预算**：本方法每个点发一次 POST（`rest/v2/insertTablet`），
         // 预算必须罩住整次调用 —— 包在循环里面就会变成「每个点一个预算」，
         // 一次 write 的墙钟上限随点数线性放大，熔断窗口也被拆成 N 份记账
@@ -191,7 +212,7 @@ impl TsdbClient for IotdbClient {
                 let body = serde_json::json!({
                     "device": p.measurement,
                     "is_aligned": false,
-                    "timestamps": [p.timestamp.unwrap_or(0)],
+                    "timestamps": [p.timestamp.expect("validated above")],
                     "measurements": measurements,
                     "data_types": data_types,
                     "values": [values],

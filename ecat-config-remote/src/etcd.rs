@@ -23,7 +23,10 @@ pub struct EtcdConfigSource {
 impl EtcdConfigSource {
     pub fn new(endpoints: Vec<String>, prefix: impl Into<String>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("static reqwest client config"),
             endpoints,
             prefix: prefix.into(),
             auth: None,
@@ -94,11 +97,10 @@ impl EtcdConfigSource {
             let (Ok(key), Ok(value)) = (String::from_utf8(key), String::from_utf8(value)) else {
                 continue;
             };
-            let relative = key
-                .strip_prefix(&self.prefix)
-                .unwrap_or(&key)
-                .trim_matches('/')
-                .replace('/', ".");
+            let Some(relative) = crate::strip_key_prefix(&key, &self.prefix) else {
+                continue;
+            };
+            let relative = relative.trim_matches('/').replace('/', ".");
             let value =
                 serde_json::from_str(&value).unwrap_or(serde_json::Value::String(value.clone()));
             map.insert(relative, value);

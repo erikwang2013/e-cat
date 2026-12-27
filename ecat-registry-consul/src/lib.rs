@@ -4,8 +4,11 @@ use ecat_registry::{Registration, Registry, RegistryError, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
-#[derive(Debug, Clone)]
+const REQUEST_TIMEOUT_SECS: u64 = 10;
+
+#[derive(Clone)]
 pub struct ConsulRegistry {
     client: reqwest::Client,
     base_url: String,
@@ -27,8 +30,13 @@ impl ConsulRegistry {
                 "consul base_url must be https (loopback http allowed for dev), got '{base_url}'"
             ));
         }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("failed to build http client: {e}"))?;
         Ok(Self {
-            client: reqwest::Client::new(),
+            client,
             base_url,
             datacenter: "dc1".into(),
             token: None,
@@ -57,6 +65,16 @@ impl ConsulRegistry {
             h.insert("X-Consul-Token".into(), token.clone());
         }
         h
+    }
+}
+
+impl std::fmt::Debug for ConsulRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsulRegistry")
+            .field("base_url", &self.base_url)
+            .field("datacenter", &self.datacenter)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish_non_exhaustive()
     }
 }
 
@@ -92,12 +110,23 @@ impl Registry for ConsulRegistry {
             }
         });
 
+        // discover 从 tag 派生协议与版本，注册必须写入同样的 tag，否则
+        // https 端点会被发现成 http:// 且版本丢失。
+        let mut tags = Vec::new();
+        if endpoint.is_some_and(|e| e.starts_with("https://")) {
+            tags.push("https".to_string());
+        }
+        if !service.version.is_empty() {
+            tags.push(format!("version={}", service.version));
+        }
+
         let req = ConsulRegisterRequest {
             id: id.clone(),
             name: service.name.clone(),
             address,
             port,
             check,
+            tags,
         };
 
         let url = format!("{}/v1/agent/service/register", self.base_url);
@@ -271,6 +300,8 @@ struct ConsulRegisterRequest {
     port: Option<u32>,
     #[serde(rename = "Check", skip_serializing_if = "Option::is_none")]
     check: Option<ConsulHealthCheck>,
+    #[serde(rename = "Tags", skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]

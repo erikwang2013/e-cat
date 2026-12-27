@@ -109,6 +109,17 @@ pub(super) struct RbComment {
     pub(super) body: String,
 }
 
+/// 带软删除的目标实体：预加载必须把已软删的行过滤掉。
+#[derive(Debug, Entity)]
+#[entity(table = "rb_soft_posts")]
+pub(super) struct RbSoftPost {
+    #[entity(pk)]
+    pub(super) id: i64,
+    pub(super) user_id: i64,
+    #[entity(soft_delete)]
+    pub(super) deleted_at: Option<String>,
+}
+
 /// belongs_to 的目标：主键**不叫** `id`，否则「匹配哪一列」写反了也看不出来。
 #[derive(Debug, Entity)]
 #[entity(table = "rb_tags")]
@@ -139,6 +150,9 @@ pub(super) struct RbUser {
 
     #[entity(belongs_to = "RbTag", foreign_key = "tag_code")]
     pub(super) tag: Option<RbTag>,
+
+    #[entity(has_many = "RbSoftPost", foreign_key = "user_id")]
+    pub(super) soft_posts: Vec<RbSoftPost>,
 }
 
 pub(super) fn row(cols: &[&str], vals: Vec<Value>) -> Row {
@@ -177,6 +191,13 @@ pub(super) fn rb_tag_row(code: &str, label: &str) -> Row {
     row(&["code", "label"], vec![json!(code), json!(label)])
 }
 
+pub(super) fn rb_soft_post_row(id: i64, user_id: i64, deleted_at: Option<&str>) -> Row {
+    row(
+        &["id", "user_id", "deleted_at"],
+        vec![json!(id), json!(user_id), json!(deleted_at)],
+    )
+}
+
 // ---- 只用手写实体能观察到的行为所需的探针 ----
 
 /// 探针实体：记录每次 `set_relation` 收到的**行数**。
@@ -196,6 +217,8 @@ static PROBE_RELS: [RelationMeta; 1] = [RelationMeta {
     target_table: "probe_targets",
     foreign_key: "owner",
     local_key: "key",
+    target_soft_delete: None,
+    target_pk: "id",
 }];
 static PROBE_META: EntityMeta = EntityMeta {
     table: "probe",

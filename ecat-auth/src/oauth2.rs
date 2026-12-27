@@ -52,7 +52,7 @@ impl IntrospectCache {
 
 /// 按白名单过滤缓存 claims：结构化字段（sub/exp/iat/role）始终保留；
 /// extra 仅保留白名单内字段；白名单含 "*" 时保留全部 extra。
-/// 仅作用于缓存值，introspection 直接返回的 claims 不受影响。
+/// 缓存命中与 introspection 直返都应用同一过滤，保证两次结果一致。
 fn filter_claims(claims: AuthClaims, whitelist: &[String]) -> AuthClaims {
     if whitelist.iter().any(|k| k == "*") {
         return claims;
@@ -107,6 +107,8 @@ impl OAuth2Layer {
         }
         let client = reqwest::Client::builder()
             .timeout(INTROSPECT_TIMEOUT)
+            // 禁止跟随重定向：307/308 会重放 POST body（含 client_secret）。
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("failed to build http client: {e}"))?;
         Ok(Self {
@@ -153,6 +155,7 @@ impl<S> Layer<S> for OAuth2Layer {
         OAuth2Service {
             inner,
             config: Arc::new(self.clone()),
+            pending_error: None,
         }
     }
 }
@@ -161,29 +164,45 @@ impl<S> Layer<S> for OAuth2Layer {
 pub struct OAuth2Service<S> {
     inner: S,
     config: Arc<OAuth2Layer>,
+    pending_error: Option<String>,
 }
 
 impl<S, B> Service<Request<B>> for OAuth2Service<S>
 where
     S: Service<Request<B>, Response = Response<axum::body::Body>> + Clone + Send + 'static,
     S::Future: Send + 'static,
-    S::Error: std::error::Error + Send + Sync + 'static,
+    S::Error: std::fmt::Display + Send + 'static,
     B: Send + 'static,
 {
     type Response = Response<axum::body::Body>;
-    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Error = std::convert::Infallible;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx).map_err(|e| Box::new(e) as _)
+        match self.inner.poll_ready(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(e)) => {
+                tracing::error!(error = %e, "oauth2 inner service not ready");
+                self.pending_error = Some(e.to_string());
+                Poll::Ready(Ok(()))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn call(&mut self, req: Request<B>) -> Self::Future {
         let token = extract_bearer(req.headers(), "Authorization");
         let config = Arc::clone(&self.config);
         let mut inner = self.inner.clone();
+        let pending_error = self.pending_error.take();
 
         Box::pin(async move {
+            if pending_error.is_some() {
+                return Ok(error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    r#"{"error":"internal server error"}"#,
+                ));
+            }
             let token = match token {
                 Some(t) => t,
                 None => {
@@ -198,7 +217,16 @@ where
                 Ok(c) => {
                     let mut req = req;
                     req.extensions_mut().insert(c);
-                    inner.call(req).await.map_err(|e| Box::new(e) as _)
+                    match inner.call(req).await {
+                        Ok(resp) => Ok(resp),
+                        Err(e) => {
+                            tracing::error!(error = %e, "oauth2 inner service error");
+                            Ok(error_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                r#"{"error":"internal server error"}"#,
+                            ))
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "oauth2 introspection failed");
@@ -212,13 +240,23 @@ where
     }
 }
 
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 async fn introspect_token(config: &OAuth2Layer, token: &str) -> Result<AuthClaims, String> {
     let key = cache_key(token);
     // TTL 内命中缓存，避免每个请求都打 introspection 端点。
+    // 同时校验 token 自身的 exp：缓存有效期不超过 exp。
     if config.cache_ttl_secs > 0 {
+        let now = now_unix_secs();
         let cache = config.cache.read().await;
         if let Some((claims, cached_at)) = cache.entries.get(&key)
             && cached_at.elapsed() < std::time::Duration::from_secs(config.cache_ttl_secs)
+            && claims.exp.map_or(true, |exp| now < exp)
         {
             return Ok(claims.clone());
         }
@@ -297,32 +335,42 @@ async fn introspect_token(config: &OAuth2Layer, token: &str) -> Result<AuthClaim
         extra,
     };
 
+    // 命中与未命中返回同一份按白名单过滤后的 claims；exp 是结构字段，
+    // 过滤不丢，仍可做过期检查。
+    let claims = filter_claims(claims, &config.claims_whitelist);
+    let now = now_unix_secs();
+    if claims.exp.is_some_and(|exp| now >= exp) {
+        return Err("token is expired".into());
+    }
+
     if config.cache_ttl_secs > 0 {
-        let mut cache = config.cache.write().await;
-        // TTL 时间淘汰：仅在缓存接近容量上限时全量扫描（O(n)），避免每次
-        // miss 写都扫全部条目；过期条目读取时被惰性跳过、命中写入时覆盖，
-        // 内存仍受容量上限约束（P2）。
-        if cache.entries.len() >= (config.cache_capacity * 9 / 10).max(1) {
-            cache.purge_expired(std::time::Duration::from_secs(config.cache_ttl_secs));
-        }
-        // 新 key 且容量已满：FIFO 逐出最旧条目（order 与 entries 一一对应，
-        // 每个 key 只入队一次，不产生重复条目）。
-        if !cache.entries.contains_key(&key) {
-            if cache.entries.len() >= config.cache_capacity
-                && let Some(oldest) = cache.order.pop_front()
-            {
-                cache.entries.remove(&oldest);
+        // 缓存有效期 = min(cache_ttl, exp - now)；已过期的不入缓存。
+        let ttl_secs = match claims.exp {
+            Some(exp) => config.cache_ttl_secs.min(exp.saturating_sub(now)),
+            None => config.cache_ttl_secs,
+        };
+        if ttl_secs > 0 {
+            let mut cache = config.cache.write().await;
+            // TTL 时间淘汰：仅在缓存接近容量上限时全量扫描（O(n)），避免每次
+            // miss 写都扫全部条目；过期条目读取时被惰性跳过、命中写入时覆盖，
+            // 内存仍受容量上限约束（P2）。
+            if cache.entries.len() >= (config.cache_capacity * 9 / 10).max(1) {
+                cache.purge_expired(std::time::Duration::from_secs(config.cache_ttl_secs));
             }
-            cache.order.push_back(key.clone());
+            // 新 key 且容量已满：FIFO 逐出最旧条目（order 与 entries 一一对应，
+            // 每个 key 只入队一次，不产生重复条目）。
+            if !cache.entries.contains_key(&key) {
+                if cache.entries.len() >= config.cache_capacity
+                    && let Some(oldest) = cache.order.pop_front()
+                {
+                    cache.entries.remove(&oldest);
+                }
+                cache.order.push_back(key.clone());
+            }
+            cache
+                .entries
+                .insert(key, (claims.clone(), std::time::Instant::now()));
         }
-        // 只缓存白名单 claims：敏感/非常规字段不落缓存（任务 #36）。
-        cache.entries.insert(
-            key,
-            (
-                filter_claims(claims.clone(), &config.claims_whitelist),
-                std::time::Instant::now(),
-            ),
-        );
     }
 
     Ok(claims)

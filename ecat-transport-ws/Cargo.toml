@@ -15,6 +15,9 @@ tokio = { workspace = true, features = ["net", "sync", "rt", "time", "macros"] }
 async-trait.workspace = true
 axum = { workspace = true, features = ["ws"] }
 tracing.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 
 [dev-dependencies]
+ecat-tls = { path = "../ecat-tls" }
 tokio = { workspace = true, features = ["macros", "rt", "io-util"] }

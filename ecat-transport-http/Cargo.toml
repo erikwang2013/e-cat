@@ -9,9 +9,13 @@ homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = []
+metrics = ["dep:ecat-metrics"]
+
 [dependencies]
 ecat-transport = { version = "10.0.0", path = "../ecat-transport" }
-ecat-metrics = { version = "10.0.0", path = "../ecat-metrics" }
+ecat-metrics = { version = "10.0.0", path = "../ecat-metrics", optional = true }
 axum.workspace = true
 tokio = { workspace = true, features = ["net", "sync", "macros", "rt"] }
 tower.workspace = true

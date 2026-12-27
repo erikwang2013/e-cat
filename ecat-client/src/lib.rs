@@ -5,6 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 
+/// 失败端点冷却时长：期间优先选择其它已解析端点。
+const FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
+
 // ── Service Resolver ──
 
 #[async_trait]
@@ -101,6 +104,7 @@ pub struct HttpClient {
     resolver: Arc<dyn ServiceResolver>,
     balancer: Arc<dyn LoadBalancer>,
     timeout: Duration,
+    failed_until: Arc<std::sync::Mutex<HashMap<String, std::time::Instant>>>,
 }
 
 impl HttpClient {
@@ -109,19 +113,8 @@ impl HttpClient {
     }
 
     pub async fn get(&self, service: &str, path: &str) -> Result<reqwest::Response, String> {
-        let endpoints = self.resolver.resolve(service).await?;
-        let endpoint = self
-            .balancer
-            .pick(&endpoints)
-            .ok_or_else(|| format!("no available endpoint for '{service}'"))?;
-        let url = join_url(&endpoint, path)?;
-        tracing::debug!(url, "http client: GET");
-        self.client
-            .get(&url)
-            .timeout(self.timeout)
-            .send()
+        self.request(reqwest::Method::GET, service, path, None)
             .await
-            .map_err(|e| format!("http request failed: {e}"))
     }
 
     pub async fn post(
@@ -130,19 +123,106 @@ impl HttpClient {
         path: &str,
         body: &[u8],
     ) -> Result<reqwest::Response, String> {
-        let endpoints = self.resolver.resolve(service).await?;
-        let endpoint = self
-            .balancer
-            .pick(&endpoints)
-            .ok_or_else(|| format!("no available endpoint for '{service}'"))?;
-        let url = join_url(&endpoint, path)?;
-        self.client
-            .post(&url)
-            .body(body.to_vec())
-            .timeout(self.timeout)
-            .send()
+        self.request(reqwest::Method::POST, service, path, Some(body.to_vec()))
             .await
-            .map_err(|e| format!("http request failed: {e}"))
+    }
+
+    /// 候选端点：跳过冷却中的失败端点（全部冷却时回退全部），先 balancer
+    /// 选中的端点，再按顺序尝试其余端点。
+    fn candidates(&self, endpoints: &[String]) -> Vec<String> {
+        let now = std::time::Instant::now();
+        let mut failed = self.failed_until.lock().unwrap_or_else(|e| e.into_inner());
+        failed.retain(|_, until| *until > now);
+        let healthy: Vec<String> = endpoints
+            .iter()
+            .filter(|e| !failed.contains_key(*e))
+            .cloned()
+            .collect();
+        let pool = if healthy.is_empty() {
+            endpoints.to_vec()
+        } else {
+            healthy
+        };
+        let Some(pick) = self.balancer.pick(&pool) else {
+            return Vec::new();
+        };
+        let mut out = vec![pick.clone()];
+        for e in pool {
+            if e != pick {
+                out.push(e);
+            }
+        }
+        out
+    }
+
+    fn mark_failed(&self, endpoint: &str) {
+        self.failed_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                endpoint.to_string(),
+                std::time::Instant::now() + FAILURE_COOLDOWN,
+            );
+    }
+
+    fn mark_ok(&self, endpoint: &str) {
+        self.failed_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(endpoint);
+    }
+
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        service: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<reqwest::Response, String> {
+        // 路径非法与端点无关，逐端点重试没有意义。
+        validate_path(path)?;
+        let endpoints = self.resolver.resolve(service).await?;
+        let candidates = self.candidates(&endpoints);
+        if candidates.is_empty() {
+            return Err(format!("no available endpoint for '{service}'"));
+        }
+        let idempotent = method != reqwest::Method::POST;
+        let mut last_err = None;
+        for (i, endpoint) in candidates.iter().enumerate() {
+            let last = i + 1 == candidates.len();
+            let url = join_url(endpoint, path)?;
+            tracing::debug!(%url, %method, "http client request");
+            let mut req = self
+                .client
+                .request(method.clone(), &url)
+                .timeout(self.timeout);
+            if let Some(b) = &body {
+                req = req.body(b.clone());
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    if idempotent && resp.status().is_server_error() {
+                        self.mark_failed(endpoint);
+                        if !last {
+                            continue;
+                        }
+                    } else {
+                        self.mark_ok(endpoint);
+                    }
+                    return Ok(resp);
+                }
+                Err(e) => {
+                    // 非幂等请求可能已到达服务端，只在连接阶段失败时重试。
+                    let retryable = e.is_connect() || (idempotent && e.is_timeout());
+                    self.mark_failed(endpoint);
+                    last_err = Some(format!("http request failed: {e}"));
+                    if !retryable {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| format!("http request failed for '{service}'")))
     }
 }
 
@@ -188,6 +268,7 @@ impl HttpClientBuilder {
             resolver,
             balancer,
             timeout: self.timeout,
+            failed_until: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
 }
@@ -195,17 +276,81 @@ impl HttpClientBuilder {
 /// RFC 3986 路径拼接：`endpoint` 带基础路径（如 `http://h:8080/base`）时
 /// `join("/health")` 会替换整段路径；保留 endpoint 的 scheme/host。
 fn join_url(endpoint: &str, path: &str) -> Result<String, String> {
+    validate_path(path)?;
     reqwest::Url::parse(endpoint)
         .and_then(|base| base.join(path))
         .map(|u| u.to_string())
         .map_err(|e| format!("invalid endpoint '{endpoint}': {e}"))
 }
 
+/// 拒绝协议相对路径（`//host` 会替换 host，SSRF）与绝对 URL。
+fn validate_path(path: &str) -> Result<(), String> {
+    if path.starts_with("//") || path.starts_with("/\\") || path.starts_with('\\') {
+        return Err(format!("path must not be protocol-relative: '{path}'"));
+    }
+    if reqwest::Url::parse(path).is_ok() {
+        return Err(format!("path must be relative, got absolute URL: '{path}'"));
+    }
+    Ok(())
+}
+
 // ── gRPC Client ──
+
+/// PEM 证书文件配置；`client_cert` 与 `client_key` 必须成对提供。
+#[derive(Clone, Debug, Default)]
+pub struct TlsConfig {
+    pub ca_cert: Option<std::path::PathBuf>,
+    pub client_cert: Option<std::path::PathBuf>,
+    pub client_key: Option<std::path::PathBuf>,
+}
+
+impl TlsConfig {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_ca_cert(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.ca_cert = Some(path.into());
+        self
+    }
+
+    pub fn with_client_cert(
+        mut self,
+        cert: impl Into<std::path::PathBuf>,
+        key: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        self.client_cert = Some(cert.into());
+        self.client_key = Some(key.into());
+        self
+    }
+
+    fn into_tonic(self) -> Result<tonic::transport::ClientTlsConfig, String> {
+        use tonic::transport::{Certificate, ClientTlsConfig, Identity};
+        if self.client_cert.is_some() != self.client_key.is_some() {
+            return Err("tls: client_cert and client_key must be set together".into());
+        }
+        let mut cfg = ClientTlsConfig::new();
+        if let Some(path) = self.ca_cert {
+            let pem = std::fs::read(&path)
+                .map_err(|e| format!("tls: read ca cert {}: {e}", path.display()))?;
+            cfg = cfg.ca_certificate(Certificate::from_pem(pem));
+        }
+        if let (Some(cert_path), Some(key_path)) = (self.client_cert, self.client_key) {
+            let cert = std::fs::read(&cert_path)
+                .map_err(|e| format!("tls: read client cert {}: {e}", cert_path.display()))?;
+            let key = std::fs::read(&key_path)
+                .map_err(|e| format!("tls: read client key {}: {e}", key_path.display()))?;
+            cfg = cfg.identity(Identity::from_pem(cert, key));
+        }
+        Ok(cfg)
+    }
+}
 
 pub struct GrpcClient {
     resolver: Arc<dyn ServiceResolver>,
     balancer: Arc<dyn LoadBalancer>,
+    tls: Option<tonic::transport::ClientTlsConfig>,
+    timeout: Option<Duration>,
 }
 
 impl GrpcClient {
@@ -221,9 +366,17 @@ impl GrpcClient {
             .balancer
             .pick(&endpoints)
             .ok_or_else(|| format!("no available endpoint for '{service}'"))?;
-        tonic::transport::Endpoint::from_shared(endpoint)
-            .map_err(|e| format!("invalid endpoint: {e}"))?
-            .connect()
+        let mut ep = tonic::transport::Endpoint::from_shared(endpoint)
+            .map_err(|e| format!("invalid endpoint: {e}"))?;
+        if let Some(timeout) = self.timeout {
+            ep = ep.timeout(timeout);
+        }
+        if let Some(tls) = &self.tls {
+            ep = ep
+                .tls_config(tls.clone())
+                .map_err(|e| format!("invalid tls config: {e}"))?;
+        }
+        ep.connect()
             .await
             .map_err(|e| format!("grpc connect failed: {e}"))
     }
@@ -232,11 +385,23 @@ impl GrpcClient {
 #[derive(Default)]
 pub struct GrpcClientBuilder {
     resolver: Option<Arc<dyn ServiceResolver>>,
+    tls: Option<TlsConfig>,
+    timeout: Option<Duration>,
 }
 
 impl GrpcClientBuilder {
     pub fn resolver(mut self, r: impl ServiceResolver + 'static) -> Self {
         self.resolver = Some(Arc::new(r));
+        self
+    }
+
+    pub fn tls(mut self, tls: TlsConfig) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
         self
     }
 
@@ -246,137 +411,11 @@ impl GrpcClientBuilder {
                 .resolver
                 .ok_or_else(|| "resolver is required".to_string())?,
             balancer: Arc::new(RoundRobin::new()),
+            tls: self.tls.map(TlsConfig::into_tonic).transpose()?,
+            timeout: self.timeout,
         })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn static_resolver_resolves() {
-        let resolver = StaticResolver::single("auth", "http://localhost:8080");
-        let eps = resolver.resolve("auth").await.unwrap();
-        assert_eq!(eps, vec!["http://localhost:8080"]);
-    }
-
-    #[tokio::test]
-    async fn static_resolver_not_found() {
-        let resolver = StaticResolver::new();
-        assert!(resolver.resolve("unknown").await.is_err());
-    }
-
-    #[test]
-    fn round_robin_picks() {
-        let balancer = RoundRobin::new();
-        let eps = vec!["a".into(), "b".into(), "c".into()];
-        let picks: Vec<_> = (0..6).map(|_| balancer.pick(&eps).unwrap()).collect();
-        assert_eq!(picks, ["a", "b", "c", "a", "b", "c"]);
-    }
-
-    #[test]
-    fn round_robin_empty() {
-        assert_eq!(RoundRobin::new().pick(&[]), None);
-    }
-
-    #[test]
-    fn random_empty() {
-        assert_eq!(RandomBalancer.pick(&[]), None);
-    }
-
-    #[tokio::test]
-    async fn client_builder_requires_resolver() {
-        let result = HttpClient::builder().build();
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn client_builder_with_resolver() {
-        let resolver = StaticResolver::single("svc", "http://localhost:9000");
-        let client = HttpClient::builder()
-            .resolver(resolver)
-            .timeout(Duration::from_secs(3))
-            .build()
-            .unwrap();
-        assert_eq!(client.timeout, Duration::from_secs(3));
-    }
-
-    #[tokio::test]
-    async fn client_does_not_follow_redirects() {
-        // 本地 mini server：/first 302 → /target；Policy::none 时客户端
-        // 直接拿到 302 而不是跟随到 /target。
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            for _ in 0..2 {
-                let Ok((mut sock, _)) = listener.accept() else {
-                    break;
-                };
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let target = req.contains("GET /target");
-                let body: &[u8] = if target {
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
-                } else {
-                    b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9999/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                };
-                let _ = sock.write_all(body);
-            }
-        });
-        let resolver = StaticResolver::single("svc", format!("http://{addr}"));
-        let client = HttpClient::builder()
-            .resolver(resolver)
-            .timeout(Duration::from_secs(3))
-            .build()
-            .unwrap();
-        let resp = client.get("svc", "/first").await.unwrap();
-        assert_eq!(resp.status(), 302, "must not follow redirects");
-    }
-
-    #[test]
-    fn join_url_normalizes_paths() {
-        assert_eq!(
-            join_url("http://h:8080", "/health").unwrap(),
-            "http://h:8080/health"
-        );
-        // RFC 3986：无前导斜杠的相对引用替换末段路径
-        assert_eq!(
-            join_url("http://h:8080/base/", "sub").unwrap(),
-            "http://h:8080/base/sub"
-        );
-        assert_eq!(
-            join_url("http://h:8080/base", "sub").unwrap(),
-            "http://h:8080/sub"
-        );
-        assert_eq!(
-            join_url("http://h:8080/base", "/health").unwrap(),
-            "http://h:8080/health"
-        );
-        assert!(join_url("not a url", "/x").is_err());
-    }
-
-    /// 端点缺少 scheme 或格式非法时在 from_shared 阶段报错，不发起网络连接。
-    #[tokio::test]
-    async fn grpc_connect_rejects_invalid_endpoint_without_network() {
-        let client = GrpcClient::builder()
-            .resolver(StaticResolver::single("svc", "not a uri"))
-            .build()
-            .unwrap();
-        let err = client.connect("svc").await.unwrap_err();
-        assert!(err.contains("invalid endpoint"), "got: {err}");
-
-        // 无 scheme：tonic 不提供默认 scheme，同样在解析阶段拒绝
-        let client = GrpcClient::builder()
-            .resolver(StaticResolver::single("svc", "localhost:8080"))
-            .build()
-            .unwrap();
-        let err = client.connect("svc").await.unwrap_err();
-        assert!(
-            err.contains("invalid endpoint") || err.contains("grpc connect failed"),
-            "got: {err}"
-        );
-    }
-}
+mod tests;

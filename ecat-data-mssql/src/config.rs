@@ -1,6 +1,6 @@
 // Copyright (c) 2026 erik <erik@erik.xyz> — https://erik.xyz
 
-use crate::url_query::{UrlQuery, parse_query};
+use crate::url_query::{UrlQuery, parse_query, redact_credentials};
 use ecat_data::{Dialect, RdbmsError};
 use ecat_tls::TlsClientConfig;
 use serde::Deserialize;
@@ -358,10 +358,9 @@ fn parse_url(url: &str) -> Result<ParsedUrl, RdbmsError> {
         return parse_ado(s, url);
     }
 
-    let rest = s
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .ok_or_else(|| RdbmsError::Config(format!("连接串缺少 `://`: {url}")))?;
+    let rest = s.split_once("://").map(|(_, rest)| rest).ok_or_else(|| {
+        RdbmsError::Config(format!("连接串缺少 `://`: {}", redact_credentials(url)))
+    })?;
 
     // 查询串从**第一个** `?` 起算（与 WHATWG 一致：`?` 之前的是 authority / path）。
     // 密码里要写 `?` 请改用 ADO 形态 —— 与 `@` / `/` 同一条既有约定。
@@ -386,7 +385,10 @@ fn parse_url(url: &str) -> Result<ParsedUrl, RdbmsError> {
 
     let (host, port) = split_host_port(hostport);
     if host.is_empty() {
-        return Err(RdbmsError::Config(format!("连接串缺少主机名: {url}")));
+        return Err(RdbmsError::Config(format!(
+            "连接串缺少主机名: {}",
+            redact_credentials(url)
+        )));
     }
 
     Ok(ParsedUrl {
@@ -401,8 +403,12 @@ fn parse_url(url: &str) -> Result<ParsedUrl, RdbmsError> {
 
 /// ADO 形态：整串交给 tiberius 的解析器，它报什么错就报什么错。
 fn parse_ado(s: &str, url: &str) -> Result<ParsedUrl, RdbmsError> {
-    let cfg = Config::from_ado_string(s)
-        .map_err(|e| RdbmsError::Config(format!("连接串解析失败（{url}）: {e}")))?;
+    let cfg = Config::from_ado_string(s).map_err(|e| {
+        RdbmsError::Config(format!(
+            "连接串解析失败（{}）: {e}",
+            redact_credentials(url)
+        ))
+    })?;
     let (host, port) = split_host_port(&cfg.get_addr());
     Ok(ParsedUrl {
         host,

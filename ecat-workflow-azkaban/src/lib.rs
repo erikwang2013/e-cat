@@ -97,12 +97,12 @@ impl AzkabanClient {
                 let resp = build(sid)
                     .send()
                     .await
-                    .map_err(|e| WorkflowError::Transport(e.to_string()))?;
+                    .map_err(|e| WorkflowError::Transport(e.without_url().to_string()))?;
                 let status = resp.status().as_u16();
                 let body = resp
                     .text()
                     .await
-                    .map_err(|e| WorkflowError::Transport(e.to_string()))?;
+                    .map_err(|e| WorkflowError::Transport(e.without_url().to_string()))?;
                 if !(200..300).contains(&status) {
                     return Err(WorkflowError::Http { status, body });
                 }
@@ -156,13 +156,13 @@ impl AzkabanClient {
                     ])
                     .send()
                     .await
-                    .map_err(|e| WorkflowError::Transport(e.to_string()))?;
+                    .map_err(|e| WorkflowError::Transport(e.without_url().to_string()))?;
                 let status = resp.status().as_u16();
                 let cookie = cookie_session(resp.headers());
                 let body = resp
                     .text()
                     .await
-                    .map_err(|e| WorkflowError::Transport(e.to_string()))?;
+                    .map_err(|e| WorkflowError::Transport(e.without_url().to_string()))?;
                 if !(200..300).contains(&status) {
                     return Err(WorkflowError::Http { status, body });
                 }
@@ -314,6 +314,8 @@ impl WorkflowClient for AzkabanClient {
         Ok(RunId(execid))
     }
 
+    /// 旧版 ajax API 只支持在 query 中携带 `session.id` 与 `execid`；出站错误
+    /// 统一用 `without_url()` 剥离 URL，避免 session 出现在错误信息/日志里。
     async fn status(&self, run: &RunId) -> Result<RunStatus, WorkflowError> {
         let value = self
             .call(|sid| {
@@ -353,10 +355,11 @@ impl WorkflowClient for AzkabanClient {
     }
 
     async fn cancel(&self, run: &RunId) -> Result<(), WorkflowError> {
+        // session.id 走 form body，不放进 URL query。
         self.call(|sid| {
             self.http
-                .request(Method::GET, "/executor?ajax=cancelFlow")
-                .query(&[("execid", run.0.as_str()), ("session.id", sid)])
+                .request(Method::POST, "/executor?action=cancel")
+                .form(&[("session.id", sid), ("execid", run.0.as_str())])
         })
         .await?;
         Ok(())

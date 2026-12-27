@@ -22,14 +22,22 @@ impl DialectSpec for SqliteSpec {
             suffix: match (limit, offset) {
                 // `None` = 不限制行数：整个 LIMIT 子句省略（见 trait 的文档）。
                 (None, 0) => String::new(),
-                (None, o) => format!(" OFFSET {o}"),
+                // SQLite 的 OFFSET 不能脱离 LIMIT：-1 表示不限制行数。
+                (None, o) => format!(" LIMIT -1 OFFSET {o}"),
                 (Some(l), 0) => format!(" LIMIT {l}"),
                 (Some(l), o) => format!(" LIMIT {l} OFFSET {o}"),
             },
         }
     }
 
-    fn insert_plan(&self, table: &str, cols: &[String], pk: &str, _n_params: usize) -> InsertPlan {
+    fn insert_plan(
+        &self,
+        table: &str,
+        cols: &[String],
+        types: &[ColType],
+        pk: &str,
+        _n_params: usize,
+    ) -> InsertPlan {
         // SQLite 3.35+ 支持 RETURNING（随 sqlx 的 bundled 版本提供）。
         InsertPlan::Single {
             sql: format!(
@@ -40,7 +48,7 @@ impl DialectSpec for SqliteSpec {
                     .collect::<Vec<_>>()
                     .join(", "),
                 (1..=cols.len())
-                    .map(|i| self.placeholder(i))
+                    .map(|i| self.placeholder_typed(i, types.get(i - 1).copied()))
                     .collect::<Vec<_>>()
                     .join(", "),
                 self.quote(pk)
@@ -48,7 +56,14 @@ impl DialectSpec for SqliteSpec {
         }
     }
 
-    fn upsert(&self, table: &str, cols: &[String], pk: &str, _n_params: usize) -> String {
+    fn upsert(
+        &self,
+        table: &str,
+        cols: &[String],
+        types: &[ColType],
+        pk: &str,
+        _n_params: usize,
+    ) -> String {
         let assigns = cols
             .iter()
             .filter(|c| c.as_str() != pk)
@@ -73,7 +88,7 @@ impl DialectSpec for SqliteSpec {
                 .collect::<Vec<_>>()
                 .join(", "),
             (1..=cols.len())
-                .map(|i| self.placeholder(i))
+                .map(|i| self.placeholder_typed(i, types.get(i - 1).copied()))
                 .collect::<Vec<_>>()
                 .join(", "),
             self.quote(pk)
@@ -93,13 +108,14 @@ impl DialectSpec for SqliteSpec {
         pk: &str,
         set_cols: &[String],
         where_extra: &[String],
+        types: &[ColType],
         n_rows: usize,
     ) -> String {
         let per_row = 1 + set_cols.len() + where_extra.len();
         let rows = (0..n_rows)
             .map(|r| {
                 let ph = (0..per_row)
-                    .map(|c| self.placeholder(r * per_row + c + 1))
+                    .map(|c| self.placeholder_typed(r * per_row + c + 1, types.get(c).copied()))
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("({ph})")
@@ -203,23 +219,24 @@ mod tests {
     }
 
     /// **只设 offset 不设 limit**（`Query::offset` 是公开方法，`.offset(n)` 合法）：
-    /// `None` 时整个 `LIMIT` 子句必须**省略**。用 `u64::MAX` 顶替「未设置」
-    /// 会产出 `LIMIT 18446744073709551615 OFFSET 20` —— 超出 BIGINT，真库拒收。
+    /// SQLite 的 OFFSET 必须伴随 LIMIT，`LIMIT -1` 表示不限行数；用 `u64::MAX`
+    /// 顶替会超出 BIGINT（且 SQLite 无法解析那么大的整数）。
     #[test]
-    fn offset_without_limit_omits_the_limit_clause() {
+    fn offset_without_limit_uses_limit_minus_one() {
         let l = s().limit_clause(None, 20, false);
         assert_eq!(l.prefix, "");
-        assert_eq!(l.suffix, " OFFSET 20");
+        assert_eq!(l.suffix, " LIMIT -1 OFFSET 20");
         assert!(
             !l.suffix.contains("18446744073709551615") && !l.suffix.contains("9223372036854775807"),
             "分页片段里不得出现哨兵数字: {}",
             l.suffix
         );
+        assert!(!l.suffix.contains("OFFSET 20") || l.suffix.ends_with(" OFFSET 20"));
     }
 
     #[test]
     fn insert_uses_returning() {
-        let plan = s().insert_plan("users", &["name".into()], "id", 1);
+        let plan = s().insert_plan("users", &["name".into()], &[], "id", 1);
         match plan {
             InsertPlan::Single { sql } => {
                 assert_eq!(
@@ -237,7 +254,7 @@ mod tests {
     /// 不写列名清单时 VALUES 的列按文档约定叫 `column1…columnN`，按位置引用。
     #[test]
     fn update_many_uses_from_values_with_positional_column_names() {
-        let sql = s().update_many_stmt("docs", "id", &["name".into()], &[], 2);
+        let sql = s().update_many_stmt("docs", "id", &["name".into()], &[], &[], 2);
         assert_eq!(
             sql,
             "UPDATE \"docs\" SET \"name\" = v.\"column2\" FROM (VALUES (?, ?), (?, ?)) \
@@ -249,7 +266,7 @@ mod tests {
     /// 位置算错就是把旧版本号当成了列值（静默错值）。
     #[test]
     fn update_many_puts_where_extras_after_the_set_columns() {
-        let sql = s().update_many_stmt("docs", "id", &["name".into()], &["version".into()], 1);
+        let sql = s().update_many_stmt("docs", "id", &["name".into()], &["version".into()], &[], 1);
         assert_eq!(
             sql,
             "UPDATE \"docs\" SET \"name\" = v.\"column2\" FROM (VALUES (?, ?, ?)) AS v \
@@ -259,7 +276,7 @@ mod tests {
 
     #[test]
     fn upsert_uses_on_conflict() {
-        let sql = s().upsert("users", &["id".into(), "name".into()], "id", 2);
+        let sql = s().upsert("users", &["id".into(), "name".into()], &[], "id", 2);
         assert!(sql.contains("ON CONFLICT"), "got: {sql}");
         assert!(sql.contains("DO UPDATE"), "got: {sql}");
     }
@@ -269,7 +286,7 @@ mod tests {
     /// 空集时的语义是「已存在就什么都不做」，即 `DO NOTHING`。
     #[test]
     fn upsert_with_only_the_pk_column_does_nothing() {
-        let sql = s().upsert("users", &["id".into()], "id", 1);
+        let sql = s().upsert("users", &["id".into()], &[], "id", 1);
         assert_eq!(
             sql,
             "INSERT INTO \"users\" (\"id\") VALUES (?) ON CONFLICT (\"id\") DO NOTHING"
@@ -308,5 +325,21 @@ mod tests {
             s().create_table_prefix("users"),
             "CREATE TABLE IF NOT EXISTS \"users\""
         );
+    }
+
+    /// SQLite 走文本/字节的 base64 往返，占位符保持裸 `?`，不加任何方言转换。
+    #[test]
+    fn typed_placeholders_stay_plain() {
+        let cols: Vec<String> = ["id", "ts", "blob"].iter().map(|s| s.to_string()).collect();
+        let types = [ColType::I64, ColType::Timestamp, ColType::Bytes];
+        match s().insert_plan("events", &cols, &types, "id", 3) {
+            InsertPlan::Single { sql } => assert_eq!(
+                sql,
+                "INSERT INTO \"events\" (\"id\", \"ts\", \"blob\") VALUES (?, ?, ?) RETURNING \"id\""
+            ),
+            other => panic!("SQLite 应走 RETURNING，得到 {other:?}"),
+        }
+        let up = s().upsert("events", &cols, &types, "id", 3);
+        assert!(up.contains("VALUES (?, ?, ?)"), "got: {up}");
     }
 }

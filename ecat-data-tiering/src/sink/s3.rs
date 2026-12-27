@@ -1,17 +1,18 @@
 // Copyright (c) 2026 erik <erik@erik.xyz> — https://erik.xyz
 //! S3 冷层 sink：整对象 NDJSON + 每 chunk 一份 manifest（提交点）+ 下载字节的 SHA-256。
 //!
-//! 幂等靠固定 key：写前用 `list` 判存在，已存在的 chunk 不重传；manifest 每次都写，
-//! 它是 commit point，也要能把「chunk 已写、manifest 丢了」的重试补齐。
+//! 幂等靠固定 key + 内容校验：已存在的 chunk 先下载比对 SHA-256，一致才不重传；
+//! 不一致说明是旧内容/半成品，重传对象再写 manifest。manifest 每次都写，它是
+//! commit point，也要能把「chunk 已写、manifest 丢了」的重试补齐。
 //! 抽样校验和只依赖按 id 排序后的行文本，输入行序不影响结果。
 use async_trait::async_trait;
 use ecat_data::{Row, StorageClient};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 use crate::archive::ColdSink;
+use crate::checksum::{canonical_ndjson, json_i64, sha256_hex, sorted_by_id};
 use crate::{TieringError, validate_ident};
 
 /// `StorageClient` 整对象在内存；brief 指定单 chunk 上限 64MB。
@@ -164,9 +165,6 @@ impl ColdSink for S3Sink {
         ensure_chunk_size(object.ndjson.len())?;
 
         let key = self.chunk_key(table, partition, chunk);
-        if !self.exists(&key).await? {
-            self.put(&key, &object.ndjson).await?;
-        }
         let manifest = Manifest {
             table: table.to_string(),
             partition: partition.to_string(),
@@ -180,6 +178,16 @@ impl ColdSink for S3Sink {
         };
         let encoded = serde_json::to_vec(&manifest)
             .map_err(|e| TieringError::Cold(format!("s3 manifest encode: {e}")))?;
+        if self.exists(&key).await? {
+            let existing_checksum = sha256_hex(&self.get(&key).await?);
+            if existing_checksum != object.checksum {
+                // 已存对象与本次行内容不一致（改过的行/半成品重试）：重传对象再写
+                // manifest，保证对象字节与 manifest 校验和一致。
+                self.put(&key, &object.ndjson).await?;
+            }
+        } else {
+            self.put(&key, &object.ndjson).await?;
+        }
         self.put(&self.manifest_key(table, partition, chunk), &encoded)
             .await?;
         Ok(object.checksum)
@@ -241,7 +249,7 @@ impl ColdSink for S3Sink {
     }
 }
 
-/// 行按 id 排序后逐行 `serde_json::to_string(row)`，尾行也带 `\n`。
+/// 行按 id 排序后走共享规范 NDJSON（列名按字典序），尾行也带 `\n`。
 fn build_chunk(
     rows: &[Row],
     id_col: &str,
@@ -250,26 +258,18 @@ fn build_chunk(
     if rows.is_empty() {
         return Err(TieringError::Cold("cannot write an empty chunk".into()));
     }
-    let mut keyed: Vec<(i64, String)> = rows
+    let keyed = sorted_by_id(rows, id_col)?;
+    let ordered: Vec<&Row> = keyed.iter().map(|(_, row)| *row).collect();
+    let ndjson = canonical_ndjson(&ordered, id_col)?;
+    let lines: Vec<(i64, &str)> = keyed
         .iter()
-        .map(|row| {
-            let id = row.get(id_col).and_then(json_i64).ok_or_else(|| {
-                TieringError::Cold(format!("cold sink row has no integer `{id_col}`"))
-            })?;
-            Ok((id, row_json(row)?))
-        })
-        .collect::<Result<_, TieringError>>()?;
-    keyed.sort_by_key(|(id, _)| *id);
-
-    let mut ndjson = String::new();
-    for (_, line) in &keyed {
-        ndjson.push_str(line);
-        ndjson.push('\n');
-    }
+        .zip(ndjson.lines())
+        .map(|((id, _), line)| (*id, line))
+        .collect();
     let (sample_step, sample_checksum, sample_rows) = match verify_sample.filter(|r| *r > 0.0) {
         Some(rate) => {
             let step = sample_step(rate);
-            let picked = pick_sample(&keyed, step);
+            let picked = pick_sample(&lines, step);
             let mut sample = String::new();
             for line in &picked {
                 sample.push_str(line);
@@ -287,15 +287,6 @@ fn build_chunk(
         sample_checksum,
         sample_rows,
     })
-}
-
-fn row_json(row: &Row) -> Result<String, TieringError> {
-    let mut map = serde_json::Map::new();
-    for (col, value) in row.columns().iter().zip(row.values()) {
-        map.insert(col.clone(), value.clone());
-    }
-    serde_json::to_string(&map)
-        .map_err(|e| TieringError::Cold(format!("failed to serialize S3 chunk row: {e}")))
 }
 
 fn ensure_chunk_size(len: usize) -> Result<(), TieringError> {
@@ -327,15 +318,6 @@ fn parse_keyed_lines<'a>(
     Ok(keyed)
 }
 
-/// 主键可能是十进制字符串（与 ClickHouse sink 同口径），数字与字符串两种形态都接受。
-fn json_i64(value: &Value) -> Option<i64> {
-    match value {
-        Value::Number(n) => n.as_i64(),
-        Value::String(s) => s.parse().ok(),
-        _ => None,
-    }
-}
-
 /// 抽样步长 `ceil(1/rate)`；`rate = 1.0` 抽全量。非法 rate 退化为 1（全量）。
 fn sample_step(rate: f32) -> u64 {
     let step = (1.0 / f64::from(rate)).ceil();
@@ -363,13 +345,6 @@ fn pick_sample<T: AsRef<str>>(keyed: &[(i64, T)], step: u64) -> Vec<&str> {
     } else {
         picked
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 #[cfg(test)]

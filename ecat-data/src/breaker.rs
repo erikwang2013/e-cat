@@ -33,6 +33,13 @@ impl<S> CircuitBreakerExecutor<S> {
     }
 }
 
+/// 哪些后端错误算「后端不可用」：只有连接失败与超时计入熔断窗口。
+/// 语法错误 / 唯一键冲突 / 坏数据（`Database`）是请求自身的问题，
+/// 计入失败会在健康主库上被 5 条普通 SQL 报错打满熔断。
+pub(crate) fn is_backend_failure(e: &RdbmsError) -> bool {
+    matches!(e, RdbmsError::Connection(_) | RdbmsError::Timeout(_))
+}
+
 /// 熔断器错误的映射：后端自身的错误**原样透出** —— 熔断只决定「调不调用」，
 /// 不改写后端报错。熔断打开/探测耗尽时后端根本没被调用，报「连接不可用」。
 /// （`RdbmsRouting` 的端点与 Redis / ClickHouse 的包装层复用同一套映射，故公开。）
@@ -60,14 +67,14 @@ impl<S: SqlExecutor> SqlExecutor for CircuitBreakerExecutor<S> {
     async fn execute(&self, sql: &str) -> Result<u64, RdbmsError> {
         // 闭包**按需构造 future**：熔断打开时内层根本没被碰。
         self.breaker
-            .call(|| self.inner.execute(sql))
+            .call_classified(|| self.inner.execute(sql), is_backend_failure)
             .await
             .map_err(map_breaker_error)
     }
 
     async fn query(&self, sql: &str) -> Result<Vec<Row>, RdbmsError> {
         self.breaker
-            .call(|| self.inner.query(sql))
+            .call_classified(|| self.inner.query(sql), is_backend_failure)
             .await
             .map_err(map_breaker_error)
     }
@@ -78,7 +85,7 @@ impl<S: SqlExecutor> SqlExecutor for CircuitBreakerExecutor<S> {
         params: &[serde_json::Value],
     ) -> Result<u64, RdbmsError> {
         self.breaker
-            .call(|| self.inner.execute_with(sql, params))
+            .call_classified(|| self.inner.execute_with(sql, params), is_backend_failure)
             .await
             .map_err(map_breaker_error)
     }
@@ -89,7 +96,7 @@ impl<S: SqlExecutor> SqlExecutor for CircuitBreakerExecutor<S> {
         params: &[serde_json::Value],
     ) -> Result<Vec<Row>, RdbmsError> {
         self.breaker
-            .call(|| self.inner.query_with(sql, params))
+            .call_classified(|| self.inner.query_with(sql, params), is_backend_failure)
             .await
             .map_err(map_breaker_error)
     }
@@ -101,7 +108,7 @@ impl<S: SqlExecutor> SqlExecutor for CircuitBreakerExecutor<S> {
         params: &[serde_json::Value],
     ) -> Result<Vec<Row>, RdbmsError> {
         self.breaker
-            .call(|| self.inner.query_write(sql, params))
+            .call_classified(|| self.inner.query_write(sql, params), is_backend_failure)
             .await
             .map_err(map_breaker_error)
     }
@@ -113,7 +120,10 @@ impl<S: SqlExecutor> SqlExecutor for CircuitBreakerExecutor<S> {
         second: &str,
     ) -> Result<Vec<Row>, RdbmsError> {
         self.breaker
-            .call(|| self.inner.execute_then_query(first, first_params, second))
+            .call_classified(
+                || self.inner.execute_then_query(first, first_params, second),
+                is_backend_failure,
+            )
             .await
             .map_err(map_breaker_error)
     }
@@ -121,6 +131,11 @@ impl<S: SqlExecutor> SqlExecutor for CircuitBreakerExecutor<S> {
     /// 纯本地判断，不会失败，也不该被「熔断」影响 —— 直接委托。
     fn dialect(&self) -> Dialect {
         self.inner.dialect()
+    }
+
+    /// 事务能力委托内层（批量写/迁移据此决定是否开事务）；不经熔断。
+    async fn begin_transaction(&self) -> Result<Option<Transaction>, RdbmsError> {
+        self.inner.begin_transaction().await
     }
 }
 
@@ -148,15 +163,26 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[derive(Clone, Copy)]
+    enum Fail {
+        None,
+        Connection,
+        Database,
+    }
+
     /// 假执行器：**每一次真正落到内层的调用**都记一笔；
     /// `fail` 决定它报错还是成功。`dialect()` 是纯本地判断，不计入。
     struct FakeExecutor {
         calls: Arc<AtomicUsize>,
-        fail: bool,
+        fail: Fail,
     }
 
     impl FakeExecutor {
         fn new(fail: bool) -> (Self, Arc<AtomicUsize>) {
+            Self::with_fail(if fail { Fail::Connection } else { Fail::None })
+        }
+
+        fn with_fail(fail: Fail) -> (Self, Arc<AtomicUsize>) {
             let calls = Arc::new(AtomicUsize::new(0));
             (
                 Self {
@@ -169,10 +195,10 @@ mod tests {
 
         fn record<T>(&self, ok: T) -> Result<T, RdbmsError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            if self.fail {
-                Err(RdbmsError::Connection("backend down".into()))
-            } else {
-                Ok(ok)
+            match self.fail {
+                Fail::None => Ok(ok),
+                Fail::Connection => Err(RdbmsError::Connection("backend down".into())),
+                Fail::Database => Err(RdbmsError::Database("unique violation".into())),
             }
         }
     }
@@ -293,7 +319,8 @@ mod tests {
         );
     }
 
-    /// 熔断只看「后端答不答」：`Ok` 记成功，后端报错记失败。
+    /// 熔断只看「后端答不答」：`Ok` 记成功；只有连接失败/超时记失败，
+    /// 普通 SQL 错误（`Database`，如唯一键冲突）不该熔断健康的后端。
     #[tokio::test]
     async fn inner_errors_count_as_failures() {
         let (inner, calls) = FakeExecutor::new(false);
@@ -311,7 +338,40 @@ mod tests {
         for _ in 0..5 {
             assert!(bad.execute_with("UPDATE t SET x = ?", &[]).await.is_err());
         }
-        assert_eq!(bad.state(), BreakerState::Open, "后端报错必须计入失败");
+        assert_eq!(bad.state(), BreakerState::Open, "连接失败必须计入失败");
+    }
+
+    #[tokio::test]
+    async fn database_errors_do_not_open_the_breaker() {
+        let (inner, calls) = FakeExecutor::with_fail(Fail::Database);
+        let exec = CircuitBreakerExecutor::new(inner, BreakerConfig::default());
+
+        for _ in 0..5 {
+            let err = exec
+                .execute_with("INSERT INTO t (v) VALUES (?)", &[])
+                .await
+                .unwrap_err();
+            assert!(matches!(err, RdbmsError::Database(_)), "got: {err:?}");
+        }
+        assert_eq!(exec.state(), BreakerState::Closed, "普通数据库错误不得熔断");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            5,
+            "错误必须原样透出且照常执行"
+        );
+
+        // 后续调用仍直达内层（没被快速失败挡住）。
+        assert!(exec.query("SELECT 1").await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn classification_only_counts_connectivity_errors() {
+        assert!(is_backend_failure(&RdbmsError::Connection("x".into())));
+        assert!(is_backend_failure(&RdbmsError::Timeout("x".into())));
+        assert!(!is_backend_failure(&RdbmsError::Database("x".into())));
+        assert!(!is_backend_failure(&RdbmsError::Config("x".into())));
+        assert!(!is_backend_failure(&RdbmsError::NoAvailableReplica));
     }
 
     /// 熔断状态可被外部读取（`RdbmsRouting` 靠它跳端点）；

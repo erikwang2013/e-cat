@@ -11,7 +11,8 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-const TX_TABLE: &str = "distributed_tx";
+pub(crate) const TX_TABLE: &str = "distributed_tx";
+pub(crate) const DEFAULT_LEASE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[async_trait]
 pub trait XaParticipant: Send + Sync {
@@ -26,6 +27,10 @@ pub trait XaParticipant: Send + Sync {
     /// 负载均衡代理，除非它保证 XA RECOVER 与 prepared XID 的会话/服务器亲和性。
     /// 否则查询可能落到不持有分支的服务器并返回空列表，恢复会误判为已解决而跳过。
     async fn xa_recover(&self) -> Result<Vec<String>, XaError>;
+
+    /// 释放为该 XID 固定的连接/句柄，但不改变 in-doubt 分支状态。
+    /// 用于取消/失败后的固定连接清理；默认 no-op（不固定连接的参与者无需实现）。
+    async fn xa_release(&self, _xid: &str) {}
 
     /// 在该参与者固定的 XA 连接上执行参数化 SQL。
     async fn execute(&self, xid: &str, sql: &str, params: &[Value]) -> Result<u64, XaError>;
@@ -63,13 +68,8 @@ pub struct TwoPhaseCoordinator {
     db: Arc<dyn RdbmsClient>,
     pub(crate) participants: HashMap<String, Arc<dyn XaParticipant>>,
     fence: Option<FenceSetting>,
-}
-
-/// 一个已 START 的分布式事务；`commit`/`rollback` 消费它。
-pub struct DistributedTx {
-    id: String,
-    participants: Vec<(String, Arc<dyn XaParticipant>)>,
-    db: Arc<dyn RdbmsClient>,
+    /// 日志行在该时长内无心跳更新则视为持有者仍活跃，恢复跳过。
+    pub(crate) lease_timeout: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +78,7 @@ pub(crate) struct LogRow {
     pub(crate) status: String,
     pub(crate) participants: Vec<String>,
     pub(crate) decision: Option<String>,
+    pub(crate) updated_at: Option<String>,
 }
 
 impl TwoPhaseCoordinator {
@@ -89,6 +90,7 @@ impl TwoPhaseCoordinator {
             db,
             participants,
             fence: None,
+            lease_timeout: DEFAULT_LEASE_TIMEOUT,
         }
     }
 
@@ -107,6 +109,12 @@ impl TwoPhaseCoordinator {
         self
     }
 
+    /// 日志租约超时（恢复只处理 updated_at 早于该时长的行）。
+    pub fn with_lease_timeout(mut self, lease_timeout: Duration) -> Self {
+        self.lease_timeout = lease_timeout;
+        self
+    }
+
     pub async fn ensure_schema(&self) -> Result<(), XaError> {
         let dialect = self.state_dialect()?;
         let id_type = if dialect == Dialect::MySql {
@@ -120,10 +128,18 @@ impl TwoPhaseCoordinator {
                 status TEXT NOT NULL,
                 participants TEXT NOT NULL,
                 decision TEXT,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                updated_at TEXT
             )"
         );
         self.db.execute(&sql).await.map_err(db_error)?;
+        // 旧表迁移：补 updated_at 列（已存在会报错，忽略）。
+        let _ = self
+            .db
+            .execute(&format!(
+                "ALTER TABLE {TX_TABLE} ADD COLUMN updated_at TEXT"
+            ))
+            .await;
         Ok(())
     }
 
@@ -131,7 +147,7 @@ impl TwoPhaseCoordinator {
     pub async fn begin(
         &self,
         participants: &[(&str, Arc<dyn XaParticipant>)],
-    ) -> Result<DistributedTx, XaError> {
+    ) -> Result<crate::DistributedTx, XaError> {
         if participants.is_empty() {
             return Err(XaError::State(
                 "2PC requires at least one participant".into(),
@@ -152,6 +168,9 @@ impl TwoPhaseCoordinator {
         let id = uuid::Uuid::new_v4().to_string();
         let names: Vec<&str> = participants.iter().map(|(name, _)| *name).collect();
         self.insert_log(&id, "started", &names, None).await?;
+        // 心跳与 START/PREPARE/COMMIT 全程并发运行，避免活跃事务的日志行
+        // 在慢速数据库操作期间被其他实例的恢复 worker 判为陈旧。
+        let heartbeat = spawn_heartbeat(Arc::clone(&self.db), id.clone(), self.lease_timeout);
 
         let mut started: Vec<(String, Arc<dyn XaParticipant>)> = Vec::new();
         for (name, participant) in participants {
@@ -159,7 +178,9 @@ impl TwoPhaseCoordinator {
                 // START 可能部分生效；尽力清理失败者，再回滚已启动的参与者。
                 let _ = participant.xa_end(&id).await;
                 let _ = participant.xa_rollback(&id).await;
+                let _ = participant.xa_release(&id).await;
                 let rollback = self.rollback_started(&id, &started).await;
+                heartbeat.abort();
                 if rollback.is_ok() {
                     let _ = self.set_log(&id, "rolled_back", Some("rollback")).await;
                 }
@@ -169,11 +190,12 @@ impl TwoPhaseCoordinator {
             }
             started.push(((*name).to_owned(), Arc::clone(participant)));
         }
-        Ok(DistributedTx {
+        Ok(crate::DistributedTx::new(
             id,
-            participants: started,
-            db: Arc::clone(&self.db),
-        })
+            started,
+            Arc::clone(&self.db),
+            heartbeat,
+        ))
     }
 
     async fn rollback_started(
@@ -181,18 +203,25 @@ impl TwoPhaseCoordinator {
         id: &str,
         started: &[(String, Arc<dyn XaParticipant>)],
     ) -> Result<(), XaError> {
+        let mut failure = None;
         for (_, participant) in started.iter().rev() {
             let _ = participant.xa_end(id).await;
-            participant.xa_rollback(id).await?;
+            if let Err(error) = participant.xa_rollback(id).await {
+                failure.get_or_insert(error);
+            }
         }
-        Ok(())
+        // 任何失败路径都不留下固定连接。
+        for (_, participant) in started {
+            participant.xa_release(id).await;
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     fn state_dialect(&self) -> Result<Dialect, XaError> {
-        match self.db.dialect() {
-            Dialect::Mssql => Err(XaError::UnsupportedDialect),
-            dialect => Ok(dialect),
-        }
+        dialect_of(&*self.db)
     }
 
     async fn insert_log(
@@ -205,21 +234,25 @@ impl TwoPhaseCoordinator {
         let dialect = self.state_dialect()?;
         let participants = serde_json::to_string(participants)
             .map_err(|e| XaError::State(format!("failed to encode participants: {e}")))?;
+        let timestamp = now()?;
         let sql = format!(
-            "INSERT INTO {TX_TABLE} (id, status, participants, decision, created_at) \
-             VALUES ({}, {}, {}, {}, {})",
+            "INSERT INTO {TX_TABLE} \
+             (id, status, participants, decision, created_at, updated_at) \
+             VALUES ({}, {}, {}, {}, {}, {})",
             placeholder(dialect, 1),
             placeholder(dialect, 2),
             placeholder(dialect, 3),
             placeholder(dialect, 4),
             placeholder(dialect, 5),
+            placeholder(dialect, 6),
         );
         let params = [
             Value::String(id.to_owned()),
             Value::String(status.to_owned()),
             Value::String(participants),
             decision.map_or(Value::Null, |d| Value::String(d.to_owned())),
-            Value::String(now()?),
+            Value::String(timestamp.clone()),
+            Value::String(timestamp),
         ];
         self.db
             .execute_with(&sql, &params)
@@ -234,30 +267,15 @@ impl TwoPhaseCoordinator {
         status: &str,
         decision: Option<&str>,
     ) -> Result<(), XaError> {
-        let dialect = self.state_dialect()?;
-        let sql = format!(
-            "UPDATE {TX_TABLE} SET status = {}, decision = {} WHERE id = {}",
-            placeholder(dialect, 1),
-            placeholder(dialect, 2),
-            placeholder(dialect, 3),
-        );
-        let params = [
-            Value::String(status.to_owned()),
-            decision.map_or(Value::Null, |d| Value::String(d.to_owned())),
-            Value::String(id.to_owned()),
-        ];
-        self.db
-            .execute_with(&sql, &params)
-            .await
-            .map_err(db_error)?;
-        Ok(())
+        set_log_on(&*self.db, id, status, decision).await
     }
 
     #[cfg(test)]
     async fn load_log(&self, id: &str) -> Result<Option<LogRow>, XaError> {
         let dialect = self.state_dialect()?;
         let sql = format!(
-            "SELECT id, status, participants, decision FROM {TX_TABLE} WHERE id = {}",
+            "SELECT id, status, participants, decision, updated_at \
+             FROM {TX_TABLE} WHERE id = {}",
             placeholder(dialect, 1)
         );
         let rows = self
@@ -268,10 +286,32 @@ impl TwoPhaseCoordinator {
         rows.first().map(row_to_log).transpose()
     }
 
+    /// 让测试中的日志行立即超过恢复租约（模拟进程崩溃后时间流逝）。
+    #[cfg(test)]
+    pub(crate) async fn expire_log_lease(&self, id: &str) -> Result<(), XaError> {
+        let dialect = self.state_dialect()?;
+        let sql = format!(
+            "UPDATE {TX_TABLE} SET updated_at = {} WHERE id = {}",
+            placeholder(dialect, 1),
+            placeholder(dialect, 2),
+        );
+        self.db
+            .execute_with(
+                &sql,
+                &[
+                    Value::String("1970-01-01T00:00:00Z".into()),
+                    Value::String(id.to_owned()),
+                ],
+            )
+            .await
+            .map_err(db_error)?;
+        Ok(())
+    }
+
     pub(crate) async fn recoverable_logs(&self) -> Result<Vec<LogRow>, XaError> {
         let dialect = self.state_dialect()?;
         let sql = format!(
-            "SELECT id, status, participants, decision FROM {TX_TABLE} \
+            "SELECT id, status, participants, decision, updated_at FROM {TX_TABLE} \
              WHERE status IN ({}, {}, {}, {}) ORDER BY created_at",
             placeholder(dialect, 1),
             placeholder(dialect, 2),
@@ -313,152 +353,74 @@ impl TwoPhaseCoordinator {
     }
 }
 
-impl DistributedTx {
-    pub fn id(&self) -> &str {
-        &self.id
-    }
+pub(crate) async fn set_log_on(
+    db: &dyn RdbmsClient,
+    id: &str,
+    status: &str,
+    decision: Option<&str>,
+) -> Result<(), XaError> {
+    let dialect = dialect_of(db)?;
+    let sql = format!(
+        "UPDATE {TX_TABLE} SET status = {}, decision = {}, updated_at = {} WHERE id = {}",
+        placeholder(dialect, 1),
+        placeholder(dialect, 2),
+        placeholder(dialect, 3),
+        placeholder(dialect, 4),
+    );
+    let params = [
+        Value::String(status.to_owned()),
+        decision.map_or(Value::Null, |d| Value::String(d.to_owned())),
+        Value::String(now()?),
+        Value::String(id.to_owned()),
+    ];
+    db.execute_with(&sql, &params).await.map_err(db_error)?;
+    Ok(())
+}
 
-    /// 在指定参与者的固定 XA 连接上执行一条参数化语句。
-    pub async fn execute(
-        &self,
-        participant: &str,
-        sql: &str,
-        params: &[Value],
-    ) -> Result<u64, XaError> {
-        let participant = self
-            .participants
-            .iter()
-            .find(|(name, _)| name == participant)
-            .map(|(_, participant)| participant)
-            .ok_or_else(|| XaError::UnknownParticipant(participant.to_owned()))?;
-        participant.execute(&self.id, sql, params).await
-    }
+/// 刷新日志行的租约时间戳（心跳）。
+pub(crate) async fn touch_log(db: &dyn RdbmsClient, id: &str) -> Result<(), XaError> {
+    let dialect = dialect_of(db)?;
+    let sql = format!(
+        "UPDATE {TX_TABLE} SET updated_at = {} WHERE id = {}",
+        placeholder(dialect, 1),
+        placeholder(dialect, 2),
+    );
+    db.execute_with(&sql, &[Value::String(now()?), Value::String(id.to_owned())])
+        .await
+        .map_err(db_error)?;
+    Ok(())
+}
 
-    /// END 全部 → PREPARE 全部 → 写 COMMIT 决策 → COMMIT 全部。
-    /// 已 committed 的协调日志直接返回 Ok；COMMIT 中途失败保留 `committing` 供恢复。
-    pub async fn commit(self) -> Result<(), XaError> {
-        if let Some(status) = self.status().await? {
-            match status.as_str() {
-                "committed" => return Ok(()),
-                "rolled_back" => {
-                    return Err(XaError::State(format!(
-                        "distributed tx `{}` was rolled back",
-                        self.id
-                    )));
-                }
-                _ => {}
+fn spawn_heartbeat(
+    db: Arc<dyn RdbmsClient>,
+    id: String,
+    lease_timeout: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let interval = heartbeat_interval(lease_timeout);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await; // 跳过立即触发
+        loop {
+            ticker.tick().await;
+            if let Err(error) = touch_log(&*db, &id).await {
+                tracing::warn!(tx = %id, %error, "2PC lease heartbeat failed");
             }
         }
-        for (name, participant) in &self.participants {
-            if let Err(error) = participant.xa_end(&self.id).await {
-                let original =
-                    XaError::State(format!("participant `{name}` XA END failed: {error}"));
-                return self.abort(original).await;
-            }
-        }
-        for (name, participant) in &self.participants {
-            if let Err(error) = participant.xa_prepare(&self.id).await {
-                let original =
-                    XaError::State(format!("participant `{name}` XA PREPARE failed: {error}"));
-                return self.abort(original).await;
-            }
-        }
-        // 先落 `prepared`：即使写 COMMIT 决策前崩溃，恢复也会按 brief 的
-        // crash-after-prepare 语义提交。
-        self.set_log("prepared", None).await?;
-        self.set_log("committing", Some("commit")).await?;
-        for (name, participant) in &self.participants {
-            if let Err(error) = participant.xa_commit(&self.id).await {
-                return Err(XaError::State(format!(
-                    "participant `{name}` XA COMMIT failed: {error}"
-                )));
-            }
-        }
-        self.set_log("committed", Some("commit")).await?;
-        Ok(())
-    }
+    })
+}
 
-    /// 全部回滚；已 rolled_back 直接 Ok。
-    pub async fn rollback(self) -> Result<(), XaError> {
-        if let Some(status) = self.status().await? {
-            match status.as_str() {
-                "rolled_back" => return Ok(()),
-                "committed" => {
-                    return Err(XaError::State(format!(
-                        "distributed tx `{}` was committed",
-                        self.id
-                    )));
-                }
-                _ => {}
-            }
-        }
-        self.set_log("rolling_back", Some("rollback")).await?;
-        for (name, participant) in self.participants.iter().rev() {
-            let _ = participant.xa_end(&self.id).await;
-            if let Err(error) = participant.xa_rollback(&self.id).await {
-                return Err(XaError::State(format!(
-                    "participant `{name}` XA ROLLBACK failed: {error}"
-                )));
-            }
-        }
-        self.set_log("rolled_back", Some("rollback")).await?;
-        Ok(())
-    }
-
-    async fn abort(self, original: XaError) -> Result<(), XaError> {
-        self.set_log("rolling_back", Some("rollback")).await?;
-        for (_, participant) in self.participants.iter().rev() {
-            let _ = participant.xa_end(&self.id).await;
-            if let Err(error) = participant.xa_rollback(&self.id).await {
-                return Err(XaError::State(format!(
-                    "{original}; rollback failed: {error}"
-                )));
-            }
-        }
-        self.set_log("rolled_back", Some("rollback")).await?;
-        Err(original)
-    }
-
-    async fn status(&self) -> Result<Option<String>, XaError> {
-        let dialect = dialect_of(&*self.db)?;
-        let sql = format!(
-            "SELECT status FROM {TX_TABLE} WHERE id = {}",
-            placeholder(dialect, 1)
-        );
-        let rows = self
-            .db
-            .query_with(&sql, &[Value::String(self.id.clone())])
-            .await
-            .map_err(db_error)?;
-        Ok(rows
-            .first()
-            .and_then(|row| row.get("status"))
-            .and_then(Value::as_str)
-            .map(str::to_owned))
-    }
-
-    async fn set_log(&self, status: &str, decision: Option<&str>) -> Result<(), XaError> {
-        let dialect = dialect_of(&*self.db)?;
-        let sql = format!(
-            "UPDATE {TX_TABLE} SET status = {}, decision = {} WHERE id = {}",
-            placeholder(dialect, 1),
-            placeholder(dialect, 2),
-            placeholder(dialect, 3),
-        );
-        let params = [
-            Value::String(status.to_owned()),
-            decision.map_or(Value::Null, |d| Value::String(d.to_owned())),
-            Value::String(self.id.clone()),
-        ];
-        self.db
-            .execute_with(&sql, &params)
-            .await
-            .map_err(db_error)?;
-        Ok(())
+fn heartbeat_interval(lease_timeout: Duration) -> Duration {
+    // 每个租约周期至少续租两次；下限 1ms 防止 interval(0) panic。
+    let third = lease_timeout / 3;
+    if third.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        third
     }
 }
 
-fn row_to_log(row: &Row) -> Result<LogRow, XaError> {
+pub(crate) fn row_to_log(row: &Row) -> Result<LogRow, XaError> {
     let participants = row
         .get("participants")
         .and_then(Value::as_str)
@@ -480,24 +442,28 @@ fn row_to_log(row: &Row) -> Result<LogRow, XaError> {
             .get("decision")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        updated_at: row
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     })
 }
 
-fn dialect_of(db: &dyn RdbmsClient) -> Result<Dialect, XaError> {
+pub(crate) fn dialect_of(db: &dyn RdbmsClient) -> Result<Dialect, XaError> {
     match db.dialect() {
         Dialect::Mssql => Err(XaError::UnsupportedDialect),
         dialect => Ok(dialect),
     }
 }
 
-fn placeholder(dialect: Dialect, n: usize) -> String {
+pub(crate) fn placeholder(dialect: Dialect, n: usize) -> String {
     match dialect {
         Dialect::Postgres => format!("${n}"),
         _ => "?".into(),
     }
 }
 
-fn db_error(error: ecat_data::RdbmsError) -> XaError {
+pub(crate) fn db_error(error: ecat_data::RdbmsError) -> XaError {
     XaError::Database(error.to_string())
 }
 
@@ -505,7 +471,7 @@ fn lock_error(error: LockError) -> XaError {
     XaError::Lock(error.to_string())
 }
 
-fn now() -> Result<String, XaError> {
+pub(crate) fn now() -> Result<String, XaError> {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(|e| XaError::State(format!("failed to format timestamp: {e}")))

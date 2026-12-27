@@ -17,6 +17,8 @@ serde_json.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
+tracing.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "time"] }

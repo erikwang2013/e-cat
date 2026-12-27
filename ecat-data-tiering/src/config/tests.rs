@@ -4,12 +4,11 @@ use serde_json::json;
 
 use super::{ColdTarget, TieringConfig, TieringError, validate_ident};
 
-fn table(name: &str, time_col: &str, id_col: &str, retention_days: u32) -> serde_json::Value {
+fn table(name: &str, time_col: &str, id_col: &str) -> serde_json::Value {
     json!({
         "name": name,
         "time_col": time_col,
         "id_col": id_col,
-        "retention_days": retention_days,
         "target": "clickhouse",
     })
 }
@@ -74,9 +73,9 @@ fn config_rejects_zero_partition_months() {
 #[test]
 fn config_rejects_empty_table_name_or_columns() {
     for t in [
-        table("", "ts", "id", 180),
-        table("events", "", "id", 180),
-        table("events", "ts", "", 180),
+        table("", "ts", "id"),
+        table("events", "", "id"),
+        table("events", "ts", ""),
     ] {
         let cfg: TieringConfig = serde_json::from_value(json!({"tables": [t]})).unwrap();
         assert!(matches!(cfg.validate(), Err(TieringError::Config(_))));
@@ -84,27 +83,35 @@ fn config_rejects_empty_table_name_or_columns() {
 }
 
 #[test]
-fn config_rejects_retention_below_hot_days() {
-    let cfg: TieringConfig = serde_json::from_value(
-        json!({"hot_days": 180, "tables": [table("events", "ts", "id", 179)]}),
-    )
-    .unwrap();
-    assert!(matches!(cfg.validate(), Err(TieringError::Config(_))));
+fn config_rejects_unsupported_retention_days() {
+    for days in [json!(179), json!(365), json!(0)] {
+        let mut t = table("events", "ts", "id");
+        t["retention_days"] = days;
+        let cfg: TieringConfig =
+            serde_json::from_value(json!({"hot_days": 180, "tables": [t]})).unwrap();
+        let err = cfg.validate().unwrap_err();
+        assert!(matches!(err, TieringError::Config(_)), "{err}");
+        assert!(err.to_string().contains("not supported"), "{err}");
+    }
 
-    let ok: TieringConfig = serde_json::from_value(
-        json!({"hot_days": 180, "tables": [table("events", "ts", "id", 180)]}),
-    )
-    .unwrap();
-    ok.validate().unwrap();
+    // 省略或显式 null 都可以：没有配置就不存在「静默不生效」。
+    let mut t = table("events", "ts", "id");
+    t["retention_days"] = json!(null);
+    for t in [table("events", "ts", "id"), t] {
+        let cfg: TieringConfig =
+            serde_json::from_value(json!({"hot_days": 180, "tables": [t]})).unwrap();
+        assert_eq!(cfg.tables[0].retention_days, None);
+        cfg.validate().unwrap();
+    }
 }
 
 #[test]
 fn config_accepts_clickhouse_and_s3_targets() {
-    let mut s3 = table("audit", "created_at", "id", 365);
+    let mut s3 = table("audit", "created_at", "id");
     s3["target"] = json!("s3");
     let cfg: TieringConfig = serde_json::from_value(json!({
         "hot_days": 30,
-        "tables": [table("events", "ts", "id", 90), s3],
+        "tables": [table("events", "ts", "id"), s3],
     }))
     .unwrap();
 

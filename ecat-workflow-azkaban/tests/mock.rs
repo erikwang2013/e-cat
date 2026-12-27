@@ -123,7 +123,15 @@ async fn mock_handler(State(mock): State<Arc<Mock>>, req: Request) -> Response {
         }))
         .into_response();
     }
-    if path == "/executor" && query.contains("ajax=cancelFlow") {
+    if path == "/executor" && query.contains("action=cancel") {
+        if method.as_str() != "POST" || !body.contains("session.id=") || !body.contains("execid=42")
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("bad cancel: {method} {uri} {body}"),
+            )
+                .into_response();
+        }
         return Json(json!({})).into_response();
     }
     (StatusCode::NOT_FOUND, "unexpected").into_response()
@@ -175,7 +183,21 @@ async fn core_operations_hit_documented_endpoints() {
     assert_eq!(status.finished_at, None);
 
     client.cancel(&run).await.unwrap();
-    assert!(has(&mock, "ajax=cancelFlow"));
+    let cancel_entry = mock
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|entry| entry.starts_with("POST /executor?action=cancel "))
+        .cloned()
+        .expect("cancel 必须是 POST /executor?action=cancel");
+    let mut parts = cancel_entry.splitn(3, ' ');
+    assert_eq!(parts.next(), Some("POST"));
+    assert_eq!(parts.next(), Some("/executor?action=cancel"));
+    let cancel_body = parts.next().unwrap_or_default();
+    assert!(cancel_body.contains("session.id=sess-1"), "{cancel_entry}");
+    assert!(cancel_body.contains("execid=42"), "{cancel_entry}");
+    assert!(!cancel_entry.contains("ajax=cancelFlow"));
 
     assert_eq!(mock.logins.load(Ordering::SeqCst), 1, "session 应被复用");
 }
@@ -217,6 +239,31 @@ async fn login_falls_back_to_set_cookie_session() {
         .await
         .unwrap();
     assert!(has(&mock, "session.id=cookie-sess"));
+}
+
+#[tokio::test]
+async fn transport_errors_do_not_leak_session_url() {
+    let mock = Arc::new(Mock::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().fallback(mock_handler).with_state(mock),
+        )
+        .await
+        .unwrap();
+    });
+    let client = client(&format!("http://{addr}"), "p");
+    client.status(&RunId("1".into())).await.unwrap();
+    handle.abort();
+    let _ = handle.await;
+
+    let err = client.status(&RunId("1".into())).await.unwrap_err();
+    let text = format!("{err:?} {err}");
+    assert!(!text.contains("sess-1"), "session leaked: {text}");
+    assert!(!text.contains("execid="), "URL leaked: {text}");
+    assert!(!text.contains("http://"), "URL leaked: {text}");
 }
 
 #[tokio::test]

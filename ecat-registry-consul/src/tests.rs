@@ -373,3 +373,35 @@ async fn discover_percent_encodes_service_name_and_dc() {
     assert!(q.contains("dc=my%20dc"), "got: {q}");
     assert!(q.contains("passing=true"), "got: {q}");
 }
+
+#[tokio::test]
+async fn register_sends_https_and_version_tags() {
+    let (base_url, seen) = spawn_register_capture().await;
+    let reg = ConsulRegistry::new(base_url).unwrap();
+    reg.register(ServiceInfo::new("web", "2.0").with_endpoint("https://10.0.0.5:8443"))
+        .await
+        .unwrap();
+    let body = seen.lock().unwrap().take().expect("register body");
+    assert_eq!(body["Tags"], serde_json::json!(["https", "version=2.0"]));
+}
+
+#[tokio::test]
+async fn register_http_endpoint_omits_https_tag() {
+    let (base_url, seen) = spawn_register_capture().await;
+    let reg = ConsulRegistry::new(base_url).unwrap();
+    reg.register(ServiceInfo::new("web", "1.0").with_endpoint("http://10.0.0.5:8080"))
+        .await
+        .unwrap();
+    let body = seen.lock().unwrap().take().expect("register body");
+    assert_eq!(body["Tags"], serde_json::json!(["version=1.0"]));
+}
+
+#[test]
+fn debug_redacts_token() {
+    let reg = ConsulRegistry::new("http://localhost:8500")
+        .unwrap()
+        .token("super-secret");
+    let dbg = format!("{reg:?}");
+    assert!(!dbg.contains("super-secret"), "token leaked: {dbg}");
+    assert!(dbg.contains("<redacted>"), "got: {dbg}");
+}

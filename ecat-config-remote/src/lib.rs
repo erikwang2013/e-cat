@@ -32,7 +32,10 @@ pub struct ConsulConfigSource {
 impl ConsulConfigSource {
     pub fn new(base_url: impl Into<String>, prefix: impl Into<String>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("static reqwest client config"),
             base_url: base_url.into(),
             prefix: prefix.into(),
             token: None,
@@ -50,6 +53,7 @@ impl ConsulConfigSource {
         &self,
         index: Option<&str>,
     ) -> Result<(HashMap<String, serde_json::Value>, Option<String>), ConfigError> {
+        validate_token_transport(&self.base_url, self.token.is_some())?;
         let url = format!("{}/v1/kv/{}", self.base_url, self.prefix);
         let mut builder = self.client.get(&url).query(&[("recurse", "true")]);
         if let Some(idx) = index {
@@ -65,16 +69,21 @@ impl ConsulConfigSource {
             .await
             .map_err(|e| ConfigError::Other(format!("consul kv: {e}")))?;
 
-        if !resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ConfigError::Other(format!("consul kv failed: {body}")));
-        }
-
+        let status = resp.status();
         let new_index = resp
             .headers()
             .get("x-consul-index")
             .and_then(|h| h.to_str().ok())
             .map(str::to_string);
+        if status == reqwest::StatusCode::NOT_FOUND {
+            // 前缀下所有 key 被删除时 Consul 返回 404：视为空配置并继续推送，
+            // 否则 watch 会一直重试旧 index，服务保留过期拓扑。
+            return Ok((HashMap::new(), new_index));
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ConfigError::Other(format!("consul kv failed: {body}")));
+        }
 
         // 阻塞查询响应必须携带 X-Consul-Index；缺失时视为错误，
         // 避免 index 恒为 Some 而 new_index 恒为 None 导致的重复推送/忙等。
@@ -91,12 +100,10 @@ impl ConsulConfigSource {
 
         let mut map = HashMap::new();
         for entry in entries {
-            let key = entry
-                .key
-                .strip_prefix(&self.prefix)
-                .unwrap_or(&entry.key)
-                .trim_matches('/')
-                .replace('/', ".");
+            let Some(relative) = strip_key_prefix(&entry.key, &self.prefix) else {
+                continue;
+            };
+            let key = relative.trim_matches('/').replace('/', ".");
             if let Some(decoded) = entry.decoded_value() {
                 if let Ok(v) = serde_json::from_str(&decoded) {
                     map.insert(key, v);
@@ -136,6 +143,9 @@ impl ConsulConfigSource {
                         }
                     }
                     Err(e) => {
+                        // 错误后重置 index：下一次用非阻塞查询重新同步，
+                        // 避免服务端索引回退/重启时带着旧 index 永久卡住。
+                        index = None;
                         if tx.send(Err(e)).await.is_err() {
                             break;
                         }
@@ -153,6 +163,43 @@ impl ConfigSource for ConsulConfigSource {
     async fn load(&self) -> Result<HashMap<String, serde_json::Value>, ConfigError> {
         Ok(self.fetch(None).await?.0)
     }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host == "localhost"
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// 带 token 时拒绝明文远程 http，避免凭据在链路上泄露；回环 http 允许开发用。
+fn validate_token_transport(base_url: &str, has_token: bool) -> Result<(), ConfigError> {
+    if !has_token {
+        return Ok(());
+    }
+    let url = reqwest::Url::parse(base_url)
+        .map_err(|e| ConfigError::Other(format!("invalid consul base_url '{base_url}': {e}")))?;
+    let host = url.host_str().unwrap_or("");
+    if url.scheme() != "https" && !is_loopback_host(host) {
+        return Err(ConfigError::Other(format!(
+            "consul token requires https (loopback http allowed for dev), got '{base_url}'"
+        )));
+    }
+    Ok(())
+}
+
+/// 剥掉 KV 前缀并去掉边界 `/`；`app/config` 不得误匹配 `app/config2/x`。
+pub(crate) fn strip_key_prefix<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        return Some(key.trim_start_matches('/'));
+    }
+    if key == prefix {
+        return Some("");
+    }
+    key.strip_prefix(prefix)?.strip_prefix('/')
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -175,300 +222,4 @@ impl ConsulKvEntry {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::extract::State;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::sync::watch;
-
-    /// mock Consul 的 watch 状态：(index, KV entries)
-    type MockConsulState = (u64, Vec<(String, String)>);
-
-    #[test]
-    fn consul_source_constructs() {
-        let _src = ConsulConfigSource::new("http://consul:8500", "app/config").token("secret");
-    }
-
-    #[test]
-    fn base64_decode_simple() {
-        let result = base64::engine::general_purpose::STANDARD
-            .decode("aGVsbG8=")
-            .unwrap();
-        assert_eq!(String::from_utf8(result).unwrap(), "hello");
-    }
-
-    #[test]
-    fn kv_entry_decoded_value_cases() {
-        let enc = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
-        let entry = ConsulKvEntry {
-            key: "k".into(),
-            value: Some(enc("hello")),
-        };
-        assert_eq!(entry.decoded_value().as_deref(), Some("hello"));
-
-        let entry = ConsulKvEntry {
-            key: "k".into(),
-            value: None,
-        };
-        assert_eq!(entry.decoded_value(), None);
-
-        let entry = ConsulKvEntry {
-            key: "k".into(),
-            value: Some("!!not-base64!!".into()),
-        };
-        assert_eq!(entry.decoded_value(), None);
-
-        // base64 合法但解码后不是 UTF-8
-        let entry = ConsulKvEntry {
-            key: "k".into(),
-            value: Some(base64::engine::general_purpose::STANDARD.encode(b"\xff\xfe")),
-        };
-        assert_eq!(entry.decoded_value(), None);
-    }
-
-    #[tokio::test]
-    async fn fetch_with_index_requires_x_consul_index_header() {
-        let base_url = spawn_mock_consul_no_index().await;
-        let source = ConsulConfigSource::new(base_url, "app");
-        let err = source.fetch(Some("1")).await.unwrap_err();
-        assert!(
-            err.to_string().contains("missing X-Consul-Index"),
-            "got: {err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn load_nested_keys_become_dotted() {
-        let (base_url, tx) = spawn_mock_consul().await;
-        tx.send((
-            1u64,
-            vec![
-                ("app/nested/key".to_string(), "{\"a\":1}".to_string()),
-                ("app/simple".to_string(), "\"str\"".to_string()),
-                ("app/badjson".to_string(), "not-json".to_string()),
-            ],
-        ))
-        .unwrap();
-        let source = ConsulConfigSource::new(base_url, "app");
-        let map = source.load().await.unwrap();
-        assert_eq!(map.get("nested.key"), Some(&serde_json::json!({"a": 1})));
-        assert_eq!(map.get("simple"), Some(&serde_json::json!("str")));
-        assert_eq!(
-            map.get("badjson"),
-            Some(&serde_json::Value::String("not-json".into()))
-        );
-    }
-
-    async fn spawn_mock_consul() -> (String, watch::Sender<MockConsulState>) {
-        let (tx, rx) =
-            watch::channel((1u64, vec![("app/key".to_string(), "{\"a\":1}".to_string())]));
-        let app = axum::Router::new()
-            .route("/v1/kv/{prefix}", axum::routing::get(kv_handler))
-            .with_state(rx);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        (format!("http://{addr}"), tx)
-    }
-
-    async fn kv_handler(
-        State(mut rx): State<watch::Receiver<MockConsulState>>,
-        axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
-    ) -> axum::response::Response {
-        let requested: u64 = params
-            .get("index")
-            .and_then(|i| i.parse().ok())
-            .unwrap_or(0);
-        if params.contains_key("index") {
-            // 模拟 Consul 阻塞查询：等待状态变化或 1s 超时后返回
-            let deadline = tokio::time::sleep(Duration::from_secs(1));
-            tokio::pin!(deadline);
-            loop {
-                if rx.borrow().0 > requested {
-                    break;
-                }
-                tokio::select! {
-                    _ = &mut deadline => break,
-                    _ = rx.changed() => {
-                        if rx.borrow().0 > requested {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let (cur_idx, entries) = rx.borrow().clone();
-        kv_response(cur_idx, &entries)
-    }
-
-    fn kv_response(cur_idx: u64, entries: &[(String, String)]) -> axum::response::Response {
-        let body: Vec<serde_json::Value> = entries
-            .iter()
-            .map(|(k, v)| {
-                serde_json::json!({
-                    "Key": k,
-                    "Value": base64::engine::general_purpose::STANDARD.encode(v),
-                })
-            })
-            .collect();
-        let mut resp = axum::response::Response::new(axum::body::Body::from(
-            serde_json::to_string(&body).unwrap(),
-        ));
-        resp.headers_mut()
-            .insert("X-Consul-Index", cur_idx.to_string().parse().unwrap());
-        resp
-    }
-
-    /// 可切换故障的 mock：fail=true 时返回 500，否则返回正常 KV 数据。
-    async fn spawn_mock_consul_fail() -> (String, Arc<AtomicBool>) {
-        let fail = Arc::new(AtomicBool::new(true));
-        let app = axum::Router::new()
-            .route("/v1/kv/{prefix}", axum::routing::get(fail_kv_handler))
-            .with_state(fail.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        (format!("http://{addr}"), fail)
-    }
-
-    async fn fail_kv_handler(State(fail): State<Arc<AtomicBool>>) -> axum::response::Response {
-        if fail.load(Ordering::SeqCst) {
-            return axum::http::Response::builder()
-                .status(500)
-                .body(axum::body::Body::from("mock failure"))
-                .unwrap();
-        }
-        kv_response(1u64, &[("app/key".to_string(), "{\"a\":1}".to_string())])
-    }
-
-    #[tokio::test]
-    async fn watch_first_frame_and_change() {
-        let (base_url, tx) = spawn_mock_consul().await;
-        let source = ConsulConfigSource::new(base_url, "app");
-        let mut rx = source.watch();
-        let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
-            .await
-            .expect("first frame timed out")
-            .unwrap()
-            .unwrap();
-        assert_eq!(first.get("key"), Some(&serde_json::json!({"a": 1})));
-
-        tx.send((
-            2u64,
-            vec![("app/key2".to_string(), "{\"b\":2}".to_string())],
-        ))
-        .unwrap();
-        let second = tokio::time::timeout(Duration::from_secs(3), rx.recv())
-            .await
-            .expect("change timed out")
-            .unwrap()
-            .unwrap();
-        assert_eq!(second.get("key2"), Some(&serde_json::json!({"b": 2})));
-        assert!(!second.contains_key("key"));
-    }
-
-    #[tokio::test]
-    async fn watch_same_index_dedupes() {
-        let (base_url, _tx) = spawn_mock_consul().await;
-        let source = ConsulConfigSource::new(base_url, "app");
-        let mut rx = source.watch();
-        tokio::time::timeout(Duration::from_secs(3), rx.recv())
-            .await
-            .expect("first frame timed out")
-            .unwrap()
-            .unwrap();
-        // 状态不变：服务器 1s 后返回同 index，不应推送
-        let result = tokio::time::timeout(Duration::from_millis(2000), rx.recv()).await;
-        assert!(result.is_err(), "no message expected on same index");
-    }
-
-    /// 不发送 X-Consul-Index 的 mock：模拟不支持索引的服务器。
-    async fn spawn_mock_consul_no_index() -> String {
-        let app =
-            axum::Router::new().route("/v1/kv/{prefix}", axum::routing::get(no_index_kv_handler));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        format!("http://{addr}")
-    }
-
-    async fn no_index_kv_handler() -> axum::response::Response {
-        // 只有 body，没有任何 X-Consul-Index 响应头
-        kv_response_without_index(1u64, &[("app/key".to_string(), "{\"a\":1}".to_string())])
-    }
-
-    fn kv_response_without_index(
-        _cur_idx: u64,
-        entries: &[(String, String)],
-    ) -> axum::response::Response {
-        let body: Vec<serde_json::Value> = entries
-            .iter()
-            .map(|(k, v)| {
-                serde_json::json!({
-                    "Key": k,
-                    "Value": base64::engine::general_purpose::STANDARD.encode(v),
-                })
-            })
-            .collect();
-        axum::response::Response::new(axum::body::Body::from(
-            serde_json::to_string(&body).unwrap(),
-        ))
-    }
-
-    #[tokio::test]
-    async fn watch_without_index_first_frame_then_backoff() {
-        let base_url = spawn_mock_consul_no_index().await;
-        let source = ConsulConfigSource::new(base_url, "app");
-        let mut rx = source.watch();
-
-        // 首帧必须推送（否则数据永远拿不到）
-        let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
-            .await
-            .expect("first frame timed out")
-            .unwrap()
-            .unwrap();
-        assert_eq!(first.get("key"), Some(&serde_json::json!({"a": 1})));
-
-        // 缺 X-Consul-Index 时应有 1s 退避：500ms 内不应有第二帧（紧循环保护）
-        let result = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
-        assert!(result.is_err(), "no message expected during backoff");
-
-        // 退避后应收到第二帧（轮询语义：服务器数据仍在推送）
-        let second = tokio::time::timeout(Duration::from_secs(3), rx.recv())
-            .await
-            .expect("second frame timed out")
-            .unwrap()
-            .unwrap();
-        assert_eq!(second.get("key"), Some(&serde_json::json!({"a": 1})));
-    }
-
-    #[tokio::test]
-    async fn watch_error_then_recovers() {
-        let (base_url, fail) = spawn_mock_consul_fail().await;
-        let source = ConsulConfigSource::new(base_url, "app");
-        let mut rx = source.watch();
-
-        // 服务器 500：应收到 Err，且 channel 未关闭（后台任务仍在运行）
-        let err = tokio::time::timeout(Duration::from_secs(3), rx.recv())
-            .await
-            .expect("error frame timed out")
-            .expect("channel closed, task must keep running");
-        assert!(err.is_err(), "expected Err, got {err:?}");
-
-        // 恢复后：1s 退避重试，应收到正常配置帧
-        fail.store(false, Ordering::SeqCst);
-        let ok = tokio::time::timeout(Duration::from_secs(3), rx.recv())
-            .await
-            .expect("recovery frame timed out")
-            .expect("channel closed, task must keep running")
-            .expect("expected Ok after recovery");
-        assert_eq!(ok.get("key"), Some(&serde_json::json!({"a": 1})));
-    }
-}
+mod tests;

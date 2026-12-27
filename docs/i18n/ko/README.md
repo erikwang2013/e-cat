@@ -5,7 +5,7 @@
 
 Ecat 한국어 이름: 한 마리 고양이
 
-**한 마리 고양이**는 [go-kratos/kratos](https://github.com/go-kratos/kratos) v3를 벤치마킹한 Rust 마이크로서비스 프레임워크입니다 (v10.0.0 · 75 crates).
+**한 마리 고양이**는 [go-kratos/kratos](https://github.com/go-kratos/kratos) v3를 벤치마킹한 Rust 마이크로서비스 프레임워크입니다 (v10.0.0 · 74 crates).
 
 API-first 개발 경험, 플러그 가능한 컴포넌트 아키텍처, 통합된 HTTP/gRPC 미들웨어 추상화, 그리고 완비된 CLI 도구 체인을 제공합니다. Kratos에 익숙한 개발자가 매끄럽게 적응할 수 있으면서도, Rust의 타입 안전성, 제로 비용 추상화, 극한의 성능을 충분히 활용할 수 있습니다.
 
@@ -324,7 +324,6 @@ e-cat/
 ├── ecat-protos/                # Protobuf 정의
 ├── ecat-errors/                # 오류 코드 체계
 ├── ecat-metadata/              # 메타데이터 전달
-├── ecat-encoding/              # 직렬화 추상화
 ├── ecat-logging/               # tracing 통합
 ├── ecat-registry/              # 서비스 등록·디스커버리
 ├── ecat-config/                # 설정 관리

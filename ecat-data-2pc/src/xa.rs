@@ -43,6 +43,61 @@ impl SqlxXaParticipant {
     async fn acquire(&self) -> Result<PoolGuard, XaError> {
         self.pool.acquire().await.map_err(db_error)
     }
+
+    /// 数据库报 unknown XID 时不能直接当成功：必须用 XA RECOVER 确认该分支
+    /// 确实已不在 in-doubt 列表中（否则可能只是假报错/仍在途）。
+    async fn confirm_gone(
+        &self,
+        xid: &str,
+        operation: &str,
+        original: XaError,
+    ) -> Result<(), XaError> {
+        confirmation_result(xid, operation, original, self.xa_recover().await)
+    }
+}
+
+/// unknown XID 的确认判定：只有 XA RECOVER 成功且列表中没有该 XID 才算已解决。
+fn confirmation_result(
+    xid: &str,
+    operation: &str,
+    original: XaError,
+    recovered: Result<Vec<String>, XaError>,
+) -> Result<(), XaError> {
+    match recovered {
+        Ok(in_doubt) if in_doubt.iter().any(|known| known == xid) => Err(XaError::State(format!(
+            "XA {operation} `{xid}` reported unknown xid ({original}), but XA RECOVER still lists it"
+        ))),
+        Ok(_) => Ok(()),
+        Err(recover_error) => Err(XaError::State(format!(
+            "XA {operation} `{xid}` failed ({original}) and XA RECOVER confirmation failed: {recover_error}"
+        ))),
+    }
+}
+
+impl Drop for SqlxXaParticipant {
+    fn drop(&mut self) {
+        let conns = self.conns.get_mut();
+        if conns.is_empty() {
+            return;
+        }
+        let dialect = self.dialect;
+        let pins: Vec<(String, Pinned)> = conns.drain().collect();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            // 无运行时无法执行异步清理；guard drop 会归还连接。
+            return;
+        };
+        handle.spawn(async move {
+            for (xid, mut pinned) in pins {
+                if pinned.prepared {
+                    // 已 PREPARE 的分支独立于连接，留给恢复处理。
+                    continue;
+                }
+                if !rollback_active(&mut pinned.guard, dialect, &xid).await {
+                    close_on_drop(&mut pinned.guard);
+                }
+            }
+        });
+    }
 }
 
 #[async_trait]
@@ -126,8 +181,16 @@ impl XaParticipant for SqlxXaParticipant {
         };
         match exec_guard(&mut guard, &sql).await {
             Ok(_) => Ok(()),
-            Err(error) if unknown_xid(&error) => Ok(()),
-            Err(error) => Err(error),
+            Err(error) if unknown_xid(&error) => {
+                // 先归还/关闭连接再查 XA RECOVER，避免池只有一条连接时自锁。
+                close_on_drop(&mut guard);
+                drop(guard);
+                self.confirm_gone(xid, "COMMIT", error).await
+            }
+            Err(error) => {
+                close_on_drop(&mut guard);
+                Err(error)
+            }
         }
     }
 
@@ -145,8 +208,28 @@ impl XaParticipant for SqlxXaParticipant {
         };
         match exec_guard(&mut guard, &sql).await {
             Ok(_) => Ok(()),
-            Err(error) if unknown_xid(&error) => Ok(()),
-            Err(error) => Err(error),
+            Err(error) if unknown_xid(&error) => {
+                close_on_drop(&mut guard);
+                drop(guard);
+                self.confirm_gone(xid, "ROLLBACK", error).await
+            }
+            Err(error) => {
+                close_on_drop(&mut guard);
+                Err(error)
+            }
+        }
+    }
+
+    async fn xa_release(&self, xid: &str) {
+        let Some(mut pinned) = self.conns.lock().await.remove(xid) else {
+            return;
+        };
+        if pinned.prepared {
+            // 已 PREPARE 的分支独立于连接，直接归还连接，不改分支状态。
+            return;
+        }
+        if !rollback_active(&mut pinned.guard, self.dialect, xid).await {
+            close_on_drop(&mut pinned.guard);
         }
     }
 
@@ -188,6 +271,29 @@ impl XaParticipant for SqlxXaParticipant {
             .get_mut(xid)
             .ok_or_else(|| XaError::UnknownXid(xid.to_owned()))?;
         exec_params(&mut pinned.guard, sql, params).await
+    }
+}
+
+/// 连接可能处于 mid-XA/失败状态时，drop 时直接关闭而不是归还池。
+fn close_on_drop(guard: &mut PoolGuard) {
+    match guard {
+        PoolGuard::Pg(conn) => conn.close_on_drop(),
+        PoolGuard::My(conn) => conn.close_on_drop(),
+        PoolGuard::Sq(conn) => conn.close_on_drop(),
+    }
+}
+
+/// 尽力回滚连接上尚未 PREPARE 的活动分支；成功返回 true。
+async fn rollback_active(guard: &mut PoolGuard, dialect: Dialect, xid: &str) -> bool {
+    match dialect {
+        Dialect::MySql => {
+            let _ = exec_guard(guard, &format!("XA END '{}'", quote_xid(xid))).await;
+            exec_guard(guard, &format!("XA ROLLBACK '{}'", quote_xid(xid)))
+                .await
+                .is_ok()
+        }
+        Dialect::Postgres => exec_guard(guard, "ROLLBACK").await.is_ok(),
+        _ => false,
     }
 }
 
@@ -304,11 +410,50 @@ fn mysql_xid(data: &str) -> String {
         .to_owned()
 }
 
+/// 仅匹配明确的 XA 协议错误码/文案；泛化的 "does not exist" 可能来自任意
+/// SQL 错误（表/列不存在），不能据此把提交/回滚当成成功。
 fn unknown_xid(error: &XaError) -> bool {
     let text = error.to_string().to_ascii_lowercase();
-    text.contains("xaer_nota") || text.contains("does not exist") || text.contains("unknown xid")
+    text.contains("xaer_nota") || text.contains("unknown xid")
 }
 
 fn db_error(error: sqlx::Error) -> XaError {
     XaError::Database(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generic_does_not_exist_error_is_not_unknown_xid() {
+        let error = XaError::Database("relation \"orders\" does not exist".into());
+        assert!(!unknown_xid(&error));
+    }
+
+    #[test]
+    fn xaer_nota_is_unknown_xid() {
+        let error = XaError::Database("ERROR 1397 (XAE04): XAER_NOTA: Unknown XID".into());
+        assert!(unknown_xid(&error));
+    }
+
+    #[test]
+    fn unknown_xid_confirmation_requires_absent_from_xa_recover() {
+        let original = || XaError::Database("XAER_NOTA: Unknown XID".into());
+        let err =
+            confirmation_result("tx-1", "COMMIT", original(), Ok(vec!["tx-1".into()])).unwrap_err();
+        assert!(err.to_string().contains("still lists"), "got {err}");
+
+        let err = confirmation_result(
+            "tx-1",
+            "ROLLBACK",
+            original(),
+            Err(XaError::Database("connection lost".into())),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("confirmation failed"), "got {err}");
+
+        confirmation_result("tx-1", "COMMIT", original(), Ok(vec!["other".into()])).unwrap();
+        confirmation_result("tx-1", "ROLLBACK", original(), Ok(Vec::new())).unwrap();
+    }
 }

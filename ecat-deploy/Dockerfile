@@ -8,14 +8,16 @@ FROM rust:1.88-slim AS builder
 RUN apt-get update && apt-get install -y pkg-config libssl-dev protobuf-compiler && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY . .
-RUN cargo build --release -p ecat-cli -p helloworld
+RUN cargo build --release --locked -p ecat-cli -p helloworld
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y ca-certificates curl && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin ecat
 # The CLI binary is named `ecat` (from ecat-cli), not `ecat-app`.
 COPY --from=builder /app/target/release/ecat /usr/local/bin/ecat
 # Example service binary; swap for your own service in production.
 COPY --from=builder /app/target/release/helloworld /usr/local/bin/helloworld
 EXPOSE 8000 9000
 HEALTHCHECK --interval=10s --timeout=3s CMD curl -f http://localhost:8000/health || exit 1
+USER ecat
 CMD ["/usr/local/bin/helloworld"]

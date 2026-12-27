@@ -30,6 +30,8 @@ pub(crate) trait CliDeps: Send + Sync {
     fn hot(&self) -> Arc<dyn RdbmsClient>;
     fn state(&self) -> ArchiveStateStore;
     fn sink(&self, table: &TableTieringConfig) -> Result<Arc<dyn ColdSink>, TieringError>;
+    /// 非 dry-run 的归档必须拿到带续租/fence 的锁；测试可注入 fake。
+    fn lock(&self) -> Option<Arc<dyn ecat_lock::FencedLock>>;
 }
 
 pub async fn run_cli(
@@ -70,8 +72,8 @@ pub(crate) async fn run_with(
 
 fn restore_error() -> TieringError {
     TieringError::Config(
-        "restore requires the operator to load cold data into a staging table first; \
-         call `prepare_staging` + `restore_partition` after the staging load"
+        "CLI restore is not supported (library-only path): load cold data into a staging \
+         table with the operator tooling, then call `prepare_staging` + `restore_partition`"
             .into(),
     )
 }
@@ -88,6 +90,12 @@ async fn run_archive(
         println!("tiering is disabled; nothing to do");
         return Ok(());
     }
+    let lock = deps.lock();
+    if !tiering.dry_run && lock.is_none() {
+        return Err(TieringError::State(
+            "non-dry-run archive requires a fenced lock, but none was provided".into(),
+        ));
+    }
     let hot = deps.hot();
     let state = deps.state();
     state.ensure_schema().await?;
@@ -95,7 +103,7 @@ async fn run_archive(
         let sink = deps.sink(table)?;
         let mut one = tiering.clone();
         one.tables = vec![table.clone()];
-        let job = ArchiveJob::new(hot.clone(), sink, state.clone(), one, None);
+        let job = ArchiveJob::new(hot.clone(), sink, state.clone(), one, lock.clone());
         let report = job.run_once().await?;
         println!(
             "tier `{}`: chunks={} rows={} dropped={} skipped={}",
@@ -169,6 +177,10 @@ impl CliDeps for LiveDeps {
             ColdTarget::Clickhouse => self.clickhouse_sink(table),
             ColdTarget::S3 => self.s3_sink(table),
         }
+    }
+
+    fn lock(&self) -> Option<Arc<dyn ecat_lock::FencedLock>> {
+        Some(Arc::new(self.state.clone()))
     }
 }
 

@@ -92,60 +92,60 @@ macro_rules! cell_fn {
         cell_fn!(@chain $name, $row, u64);
     };
     (@chain $name:ident, $row:ty $(, $unsigned:ty)?) => {
-        pub fn $name(row: &$row, col: &str) -> Result<serde_json::Value, RdbmsError> {
-            if row.try_get_raw(col).is_ok_and(|v| v.is_null()) {
+        pub fn $name(row: &$row, idx: usize, col: &str) -> Result<serde_json::Value, RdbmsError> {
+            if row.try_get_raw(idx).is_ok_and(|v| v.is_null()) {
                 return Ok(serde_json::Value::Null);
             }
-            if let Ok(n) = row.try_get::<i64, _>(col) {
+            if let Ok(n) = row.try_get::<i64, _>(idx) {
                 return Ok(serde_json::Value::Number(n.into()));
             }
-            if let Ok(n) = row.try_get::<i32, _>(col) {
+            if let Ok(n) = row.try_get::<i32, _>(idx) {
                 return Ok(serde_json::Value::Number((n as i64).into()));
             }
             // PG 的 int2
-            if let Ok(n) = row.try_get::<i16, _>(col) {
+            if let Ok(n) = row.try_get::<i16, _>(idx) {
                 return Ok(serde_json::Value::Number((n as i64).into()));
             }
-            if let Ok(n) = row.try_get::<f64, _>(col) {
+            if let Ok(n) = row.try_get::<f64, _>(idx) {
                 return Ok(float_to_json(n));
             }
             // PG 的 real/float4
-            if let Ok(n) = row.try_get::<f32, _>(col) {
+            if let Ok(n) = row.try_get::<f32, _>(idx) {
                 return Ok(f32_to_json(n));
             }
             $(
                 // MySQL 的 UNSIGNED 整数列（含 BIGINT UNSIGNED 主键）：
                 // 有符号分支全被 `!UNSIGNED` 拒绝，只有这里认。
-                if let Ok(n) = row.try_get::<$unsigned, _>(col) {
+                if let Ok(n) = row.try_get::<$unsigned, _>(idx) {
                     return Ok(serde_json::Value::Number(n.into()));
                 }
             )?
-            if let Ok(b) = row.try_get::<bool, _>(col) {
+            if let Ok(b) = row.try_get::<bool, _>(idx) {
                 return Ok(serde_json::Value::Bool(b));
             }
             // PG 的 timestamptz、MySQL 的 datetime/timestamp
-            if let Ok(dt) = row.try_get::<time::OffsetDateTime, _>(col) {
+            if let Ok(dt) = row.try_get::<time::OffsetDateTime, _>(idx) {
                 return Ok(serde_json::Value::String(rfc3339(dt, col)?));
             }
             // PG 的 timestamp（无时区）；sqlite 的 datetime 文本
-            if let Ok(dt) = row.try_get::<time::PrimitiveDateTime, _>(col) {
+            if let Ok(dt) = row.try_get::<time::PrimitiveDateTime, _>(idx) {
                 return Ok(serde_json::Value::String(rfc3339(dt.assume_utc(), col)?));
             }
             // PG/MySQL 的 date；sqlite 的纯日期文本（上面的 datetime 解析要求带时间，先失败）
-            if let Ok(d) = row.try_get::<time::Date, _>(col) {
+            if let Ok(d) = row.try_get::<time::Date, _>(idx) {
                 return Ok(serde_json::Value::String(d.to_string()));
             }
-            if let Ok(s) = row.try_get::<String, _>(col) {
+            if let Ok(s) = row.try_get::<String, _>(idx) {
                 return Ok(serde_json::Value::String(s));
             }
-            if let Ok(b) = row.try_get::<Vec<u8>, _>(col) {
+            if let Ok(b) = row.try_get::<Vec<u8>, _>(idx) {
                 return Ok(serde_json::Value::String(
                     base64::engine::general_purpose::STANDARD.encode(b),
                 ));
             }
             Err(RdbmsError::Database(format!(
                 "unsupported column type in result set: {col} ({})",
-                row.try_get_raw(col)
+                row.try_get_raw(idx)
                     .map(|v| v.type_info().name().to_string())
                     .unwrap_or_else(|_| "unknown".into())
             )))
@@ -175,7 +175,8 @@ macro_rules! rows_fn {
                 .map(|row| {
                     let values = columns
                         .iter()
-                        .map(|col| $cell(row, col))
+                        .enumerate()
+                        .map(|(i, col)| $cell(row, i, col))
                         .collect::<Result<Vec<serde_json::Value>, RdbmsError>>()?;
                     Ok(Row::new(columns.clone(), values))
                 })
@@ -291,6 +292,26 @@ mod tests {
 
     /// 整数列必须是数字，不能被 bool 分支吃掉（sqlite 的 `bool::compatible`
     /// 把 Integer 也算兼容，bool 排最前时这里会得到 `true`）。
+    /// 同名重复列（`SELECT users.id, posts.id`）必须按位置各自解码，
+    /// 按列名回查会让两列都拿到第一列的值。
+    #[tokio::test]
+    async fn duplicate_column_names_decode_positionally() {
+        let db = mem_sqlite("cell_dup_cols").await;
+        let rows = db
+            .query("SELECT 1 AS id, 2 AS id, 3 AS other")
+            .await
+            .unwrap();
+        assert_eq!(rows[0].columns(), ["id", "id", "other"]);
+        assert_eq!(
+            rows[0].values(),
+            [
+                serde_json::json!(1),
+                serde_json::json!(2),
+                serde_json::json!(3)
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn integers_stay_numbers() {
         let db = mem_sqlite("cell_int").await;

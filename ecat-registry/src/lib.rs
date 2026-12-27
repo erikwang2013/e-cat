@@ -45,9 +45,21 @@ impl Registration {
             registry: Some(registry),
         }
     }
+
+    /// Explicitly deregister and await the registry call. Preferred over
+    /// relying on `Drop` at shutdown, where the spawned task may never run.
+    pub async fn deregister(mut self) -> Result<(), RegistryError> {
+        match self.registry.take() {
+            Some(reg) => reg.deregister(&self.id).await,
+            None => Ok(()),
+        }
+    }
 }
 
 impl Drop for Registration {
+    /// Best-effort cleanup: spawns deregistration without awaiting it, so it
+    /// can be lost if the runtime shuts down immediately. Call
+    /// [`Registration::deregister`] for a guaranteed deregistration.
     fn drop(&mut self) {
         if let Some(reg) = self.registry.take() {
             let id = self.id.clone();

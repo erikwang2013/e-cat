@@ -35,6 +35,7 @@ fn new_without_router_has_none() {
     assert!(srv.router.is_none());
 }
 
+#[cfg(feature = "metrics")]
 #[tokio::test]
 async fn auto_mounts_metrics_endpoint() {
     use tower::ServiceExt;
@@ -50,6 +51,24 @@ async fn auto_mounts_metrics_endpoint() {
         .await
         .unwrap();
     assert_eq!(resp.status(), axum::http::StatusCode::OK);
+}
+
+#[cfg(not(feature = "metrics"))]
+#[tokio::test]
+async fn metrics_not_mounted_without_feature() {
+    use tower::ServiceExt;
+    let srv = HttpServer::new("127.0.0.1:0");
+    let resp = srv
+        .merged_router()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/metrics")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
 }
 
 fn write_pem_files(
@@ -395,6 +414,7 @@ async fn mtls_server_accepts_client_cert_and_rejects_missing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "metrics")]
 #[tokio::test]
 async fn user_metrics_route_wins_without_panic() {
     use tower::ServiceExt;
@@ -416,4 +436,49 @@ async fn user_metrics_route_wins_without_panic() {
     assert_eq!(resp.status(), axum::http::StatusCode::OK);
     let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
     assert_eq!(String::from_utf8(body.to_vec()).unwrap(), "user-metrics");
+}
+
+/// 回归：serve 必须带 ConnectInfo，否则 RateLimitLayer 取不到对端地址，
+/// 所有请求会退化为同一个共享限流桶。
+#[tokio::test]
+async fn serve_attaches_connect_info() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn peer(
+        axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    ) -> String {
+        addr.ip().to_string()
+    }
+    let port = free_port().await;
+    let server = Arc::new(
+        HttpServer::new(format!("127.0.0.1:{port}"))
+            .router(Router::new().route("/peer", get(peer))),
+    );
+    let task = tokio::spawn({
+        let server = Arc::clone(&server);
+        async move { server.start().await }
+    });
+    let mut stream = loop {
+        match TcpStream::connect(("127.0.0.1", port)).await {
+            Ok(stream) => break stream,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        }
+    };
+    stream
+        .write_all(b"GET /peer HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_to_string(&mut resp),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        resp.contains("200 OK") && resp.contains("127.0.0.1"),
+        "ConnectInfo missing from request extensions: {resp}"
+    );
+    server.stop().await.unwrap();
+    let _ = task.await;
 }

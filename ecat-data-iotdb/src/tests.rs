@@ -156,19 +156,46 @@ async fn insert_tablet_sends_full_protocol_body() {
 }
 
 #[tokio::test]
-async fn insert_tablet_defaults_timestamp_to_zero() {
+async fn insert_tablet_rejects_missing_timestamp_without_sending() {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let base_url = spawn_mock_insert(captured.clone(), 200, "").await;
     let client = IotdbClient::new(base_url, "root", "root");
 
-    client
+    let err = client
         .write(&[DataPoint::new("mem").with_field("used", FieldValue::Int(7))])
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument, "got: {err}");
+    assert!(err.message.contains("timestamp"), "got: {err}");
+    assert!(
+        captured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty(),
+        "缺时间戳必须在发请求前拒绝，不能伪造 epoch 0"
+    );
+}
 
-    let reqs = captured.lock().unwrap_or_else(|e| e.into_inner());
-    let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
-    assert_eq!(body["timestamps"], serde_json::json!([0]));
+#[tokio::test]
+async fn insert_tablet_rejects_tags_without_sending() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let base_url = spawn_mock_insert(captured.clone(), 200, "").await;
+    let client = IotdbClient::new(base_url, "root", "root");
+
+    let point = DataPoint::new("cpu")
+        .with_tag("host", "h1")
+        .with_field("usage", FieldValue::Int(1))
+        .with_timestamp(10);
+    let err = client.write(&[point]).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument, "got: {err}");
+    assert!(err.message.contains("tags"), "got: {err}");
+    assert!(
+        captured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty(),
+        "tags 无法表示时必须报错，不能静默丢弃"
+    );
 }
 
 #[tokio::test]
@@ -177,8 +204,12 @@ async fn insert_tablet_sends_one_request_per_point() {
     let base_url = spawn_mock_insert(captured.clone(), 200, "").await;
     let client = IotdbClient::new(base_url, "root", "root");
 
-    let p1 = DataPoint::new("cpu").with_field("usage", FieldValue::Float(0.5));
-    let p2 = DataPoint::new("mem").with_field("used", FieldValue::Int(1));
+    let p1 = DataPoint::new("cpu")
+        .with_field("usage", FieldValue::Float(0.5))
+        .with_timestamp(1);
+    let p2 = DataPoint::new("mem")
+        .with_field("used", FieldValue::Int(1))
+        .with_timestamp(2);
     client.write(&[p1, p2]).await.unwrap();
 
     let reqs = captured.lock().unwrap_or_else(|e| e.into_inner());
@@ -200,7 +231,9 @@ async fn write_returns_err_on_http_error() {
     let base_url = spawn_mock_insert(captured.clone(), 500, "boom").await;
     let client = IotdbClient::new(base_url, "root", "root");
     let err = client
-        .write(&[DataPoint::new("cpu").with_field("x", FieldValue::Int(1))])
+        .write(&[DataPoint::new("cpu")
+            .with_field("x", FieldValue::Int(1))
+            .with_timestamp(1)])
         .await
         .unwrap_err();
     assert!(err.to_string().contains("boom"), "got: {err}");
@@ -218,7 +251,9 @@ async fn write_returns_err_on_2xx_with_failure_code() {
     .await;
     let client = IotdbClient::new(base_url, "root", "root");
     let err = client
-        .write(&[DataPoint::new("cpu").with_field("x", FieldValue::Int(1))])
+        .write(&[DataPoint::new("cpu")
+            .with_field("x", FieldValue::Int(1))
+            .with_timestamp(1)])
         .await
         .unwrap_err();
     assert!(err.to_string().contains("table not exists"), "got: {err}");
@@ -230,7 +265,9 @@ async fn write_converts_non_finite_float_to_zero() {
     let base_url = spawn_mock_insert(captured.clone(), 200, "").await;
     let client = IotdbClient::new(base_url, "root", "root");
     client
-        .write(&[DataPoint::new("cpu").with_field("x", FieldValue::Float(f64::NAN))])
+        .write(&[DataPoint::new("cpu")
+            .with_field("x", FieldValue::Float(f64::NAN))
+            .with_timestamp(1)])
         .await
         .unwrap();
     let reqs = captured.lock().unwrap_or_else(|e| e.into_inner());

@@ -14,8 +14,8 @@ use crate::{TieringError, validate_ident};
 /// 冷层区间查询抽象；实现方（如 ClickHouse 适配）自己绑定参数。
 #[async_trait]
 pub trait ColdQuery: Send + Sync {
-    /// 返回 `[from, to]` 内的行。`params` 原样下发给冷层：热层 SQL 只由表元数据
-    /// 与区间构造，不接收任意谓词。
+    /// 返回闭区间 `[from, to]` 内的行。`params` 由冷层实现绑定；`TieredQuery`
+    /// 因热层无法应用非空 `params` 会直接拒绝（热层 SQL 只由表元数据与区间构造）。
     ///
     /// 实现必须**按表主键升序**返回，再应用 `limit`/`offset`：跨边界查询按
     /// `limit + offset` 向两侧下推前缀，依赖该顺序才能合并出正确的全局页。
@@ -56,14 +56,15 @@ impl TieredQuery {
 
     /// 查询 `[from, to]` 内最多 `limit` 行（跳过 `offset`）。
     ///
-    /// 区间全在热层保留期内只查热层，全在边界外只查冷层；跨边界时两侧各取
-    /// `limit + offset` 行，按主键合并去重、排序后再分页。冷层失败直接返回错误。
-    /// 热层本期只支持 MySQL 方言，其他方言返回 [`TieringError::UnsupportedDialect`]。
+    /// 热层是权威数据源：分区可能因热冷混合/归档滞后还留在热层，所以只要区间
+    /// 未全在热层保留期内，热层都按完整请求区间查询；冷层（区间与冷区重叠时）
+    /// 同取 `limit + offset` 行，按主键合并去重（重复主键保留热层副本）后分页。
+    /// 冷层失败直接返回错误。热层本期只支持 MySQL 方言，其他方言返回
+    /// [`TieringError::UnsupportedDialect`]。
     ///
     /// `params` 是**冷层绑定值**（如冷层谓词），不是全局行过滤器：热层 SQL 只由
-    /// 表元数据与区间构造。只有全冷区间会把它原样下发给冷层；热层参与（全热或
-    /// 跨边界）时传入非空 `params` 返回 [`TieringError::Config`]，避免热层被静默
-    /// 忽略而返回错结果。
+    /// 表元数据与区间构造。热层始终参与（可能仍有未归档旧行），因此传入非空
+    /// `params` 一律返回 [`TieringError::Config`]，避免静默返回错结果。
     pub async fn query_range(
         &self,
         table: &str,
@@ -90,7 +91,7 @@ impl TieredQuery {
 
         let boundary = OffsetDateTime::now_utc() - Duration::days(i64::from(table.hot_days));
         // `params` 只能由冷层绑定；热层 SQL 不接受任意谓词，忽略会造成静默错结果。
-        if to >= boundary && !params.is_empty() {
+        if !params.is_empty() {
             return Err(TieringError::Config(format!(
                 "params are cold-side only; the hot side cannot apply them (table `{}`)",
                 table.name
@@ -99,18 +100,14 @@ impl TieredQuery {
         if from >= boundary {
             return self.hot_range(table, from, to, limit, offset).await;
         }
-        if to < boundary {
-            return self
-                .cold
-                .query_range(&table.name, from, to, params, limit, offset)
-                .await;
-        }
-        // 跨边界：任一侧都可能贡献前 limit+offset 行，两侧都按它下推。
+        // 热层按完整请求区间查（跳过的混合分区/滞后归档里的旧行只能在热层找到），
+        // 冷层覆盖与冷区重叠的部分；两侧都按 limit+offset 下推。
+        let cold_to = if to < boundary { to } else { boundary };
         let pushdown = limit.saturating_add(offset);
-        let mut rows = self.hot_range(table, boundary, to, pushdown, 0).await?;
+        let mut rows = self.hot_range(table, from, to, pushdown, 0).await?;
         rows.extend(
             self.cold
-                .query_range(&table.name, from, boundary, params, pushdown, 0)
+                .query_range(&table.name, from, cold_to, params, pushdown, 0)
                 .await?,
         );
         sort_dedupe_paginate(table, rows, limit, offset)
@@ -212,12 +209,20 @@ fn as_i64(n: u64, what: &str) -> Result<i64, TieringError> {
     i64::try_from(n).map_err(|_| TieringError::Config(format!("{what} out of range: {n}")))
 }
 
-fn fmt_time(ts: OffsetDateTime) -> Result<String, TieringError> {
-    ts.to_offset(UtcOffset::UTC)
+/// UTC 时间字面量；有小数秒时保留全部精度，避免截断后边界偏移。
+pub(crate) fn fmt_time(ts: OffsetDateTime) -> Result<String, TieringError> {
+    let ts = ts.to_offset(UtcOffset::UTC);
+    let mut out = ts
         .format(format_description!(
             "[year]-[month]-[day] [hour]:[minute]:[second]"
         ))
-        .map_err(|e| TieringError::State(format!("failed to format boundary: {e}")))
+        .map_err(|e| TieringError::State(format!("failed to format timestamp: {e}")))?;
+    let nanos = ts.nanosecond();
+    if nanos != 0 {
+        out.push('.');
+        out.push_str(format!("{nanos:09}").trim_end_matches('0'));
+    }
+    Ok(out)
 }
 
 #[cfg(feature = "clickhouse")]

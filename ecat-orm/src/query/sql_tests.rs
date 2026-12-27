@@ -252,15 +252,11 @@ fn mssql_limit_without_offset_uses_top_prefix() {
     assert!(b.sql.starts_with("SELECT TOP (10) "), "got: {}", b.sql);
 }
 
-/// **只设 offset 不设 limit**：`offset()` 是 Task 11 已交付的公开方法，
-/// `.offset(n).fetch()` 完全合法 —— 而旧实现在**四个方言上都产出真库拒收的 SQL**
-/// （PG/SQLite/MySQL `LIMIT 18446744073709551615 OFFSET 20`、MSSQL
-/// `FETCH NEXT 18446744073709551615 ROWS ONLY`，都超 BIGINT）。
-///
-/// 这里**五个方言各整串断言一次**：`contains` 式断言对「子句出现在错误位置」
-/// 恒真（Task 12 实测），而这条要钉的正是「整个 LIMIT/FETCH 片段不在」。
+/// **只设 offset 不设 limit**：SQLite 用 `LIMIT -1`，MySQL 用协议规定的
+/// `LIMIT 18446744073709551615`（文档里的「不限行数」写法）；PG / Standard /
+/// MSSQL 整个省略 LIMIT/FETCH。五个方言各整串断言一次。
 #[test]
-fn offset_without_limit_never_emits_a_sentinel_number() {
+fn offset_without_limit_emits_dialect_correct_sql() {
     let q = U::query().offset(20);
     let expected = [
         (
@@ -269,7 +265,7 @@ fn offset_without_limit_never_emits_a_sentinel_number() {
         ),
         (
             Dialect::Sqlite,
-            r#"SELECT "id", "name", "deleted_at" FROM "users" WHERE "deleted_at" IS NULL OFFSET 20"#,
+            r#"SELECT "id", "name", "deleted_at" FROM "users" WHERE "deleted_at" IS NULL LIMIT -1 OFFSET 20"#,
         ),
         (
             Dialect::Postgres,
@@ -277,7 +273,8 @@ fn offset_without_limit_never_emits_a_sentinel_number() {
         ),
         (
             Dialect::MySql,
-            "SELECT `id`, `name`, `deleted_at` FROM `users` WHERE `deleted_at` IS NULL OFFSET 20",
+            "SELECT `id`, `name`, `deleted_at` FROM `users` WHERE `deleted_at` IS NULL \
+             LIMIT 18446744073709551615 OFFSET 20",
         ),
         (
             Dialect::Mssql,
@@ -288,16 +285,25 @@ fn offset_without_limit_never_emits_a_sentinel_number() {
     for (d, want) in expected {
         let b = sel(&q, d);
         assert_eq!(b.sql, want, "{d:?} 的 SQL 形状不对");
-        assert!(
-            !b.sql.contains("18446744073709551615") && !b.sql.contains("9223372036854775807"),
-            "{d:?} 漏出哨兵数字: {}",
-            b.sql
-        );
-        assert!(
-            !b.sql.contains("LIMIT") && !b.sql.contains("FETCH"),
-            "{d:?} 不该带 LIMIT/FETCH: {}",
-            b.sql
-        );
+        match d {
+            Dialect::MySql => assert!(
+                b.sql.contains("LIMIT 18446744073709551615 OFFSET 20"),
+                "MySQL 必须显式给出协议的无限 LIMIT: {}",
+                b.sql
+            ),
+            Dialect::Sqlite => assert!(
+                b.sql.contains("LIMIT -1 OFFSET 20"),
+                "SQLite 必须用 LIMIT -1: {}",
+                b.sql
+            ),
+            _ => assert!(
+                !b.sql.contains("LIMIT")
+                    && !b.sql.contains("FETCH")
+                    && !b.sql.contains("18446744073709551615"),
+                "{d:?} 不该带 LIMIT/FETCH 或哨兵数字: {}",
+                b.sql
+            ),
+        }
         assert!(b.params.is_empty());
     }
 }

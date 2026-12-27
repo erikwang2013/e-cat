@@ -298,6 +298,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn api_key_layer_mounts_on_axum_router() {
+        let mut keys = HashMap::new();
+        keys.insert(
+            "key1".into(),
+            AuthClaims {
+                sub: "user1".into(),
+                exp: None,
+                iat: None,
+                role: None,
+                extra: HashMap::new(),
+            },
+        );
+        let app = axum::Router::new()
+            .route("/", axum::routing::get(|| async { "ok" }))
+            .layer(ApiKeyLayer::new(keys));
+
+        let resp = tower::ServiceExt::oneshot(
+            app.clone(),
+            axum::http::Request::builder()
+                .header("X-API-Key", "key1")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+
+        let resp = tower::ServiceExt::oneshot(
+            app,
+            axum::http::Request::builder()
+                .header("X-API-Key", "nope")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), http::StatusCode::UNAUTHORIZED);
+    }
+
+    /// poll_ready 返回 Err 时记下错误，下一次 call 直接 500，不调用内层。
+    #[tokio::test]
+    async fn api_key_poll_ready_error_yields_500_without_calling_inner() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        #[derive(Clone)]
+        struct NotReady(Arc<AtomicU32>);
+
+        impl tower::Service<http::Request<axum::body::Body>> for NotReady {
+            type Response = http::Response<axum::body::Body>;
+            type Error = std::io::Error;
+            type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+            fn poll_ready(
+                &mut self,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Err(std::io::Error::other("not ready")))
+            }
+
+            fn call(&mut self, _req: http::Request<axum::body::Body>) -> Self::Future {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(http::Response::new(axum::body::Body::from("ok"))) })
+            }
+        }
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let svc = ApiKeyLayer::new(HashMap::new()).layer(NotReady(Arc::clone(&calls)));
+        let resp = tower::ServiceExt::oneshot(
+            svc,
+            http::Request::builder()
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn api_key_layer_custom_header_name() {
         use tower::ServiceExt;
 

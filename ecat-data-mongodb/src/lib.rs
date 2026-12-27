@@ -16,11 +16,13 @@ mod metrics;
 #[cfg(feature = "metrics")]
 pub use metrics::register_outbound_metrics;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct MongoConfig {
     pub url: String,
     pub database: String,
-    // TODO(5c): 未接线（spec 未要求；mongodb 3.x 的 TLS 走 URI 选项）
+    /// TLS 配置：`ca_cert` 为 CA 文件路径，`client_cert`/`client_key` 为
+    /// PEM 文件路径（两者须成对；分开时构建 combined PEM 交给驱动），
+    /// `skip_verify` 仅测试/开发用。未启用时保留 URI 自带的 TLS 选项。
     #[serde(default)]
     pub tls: Option<TlsClientConfig>,
     /// 单次命令超时秒数。`0` = 禁用；未配置 = 30 秒。
@@ -41,6 +43,101 @@ pub struct MongoConfig {
     /// 连接池下限（后台保活连接数）。未配置 = 驱动默认 0。
     #[serde(default)]
     pub min_pool_size: Option<u32>,
+}
+
+/// Hide credentials embedded in a URL's userinfo for Debug output.
+fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    match rest.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://***@{host}"),
+        None => url.to_string(),
+    }
+}
+
+impl std::fmt::Debug for MongoConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MongoConfig")
+            .field("url", &redact_url(&self.url))
+            .field("database", &self.database)
+            .field("tls", &self.tls)
+            .field("query_timeout_secs", &self.query_timeout_secs)
+            .field("breaker", &self.breaker)
+            .field("max_pool_size", &self.max_pool_size)
+            .field("min_pool_size", &self.min_pool_size)
+            .finish()
+    }
+}
+
+/// Driver only accepts a single combined cert+key PEM file; merge separate
+/// client cert/key files into a 0600 temp file.
+/// shortcut: temp combined PEM lives until OS tmp cleanup; replace once driver
+/// accepts separate cert/key paths.
+fn combine_cert_key(cert_path: &str, key_path: &str) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    let mut pem =
+        std::fs::read(cert_path).map_err(|e| format!("read client_cert {cert_path}: {e}"))?;
+    let key = std::fs::read(key_path).map_err(|e| format!("read client_key {key_path}: {e}"))?;
+    pem.extend_from_slice(&key);
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "ecat-mongodb-tls-{}-{}.pem",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&path)
+        .map_err(|e| format!("create combined pem {}: {e}", path.display()))?;
+    file.write_all(&pem)
+        .map_err(|e| format!("write combined pem {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+fn apply_tls(
+    cfg: &TlsClientConfig,
+    options: &mut mongodb::options::ClientOptions,
+) -> Result<(), Error> {
+    if !cfg.is_enabled() {
+        return Ok(());
+    }
+    let tls_err =
+        |msg: String| Error::new(ErrorCode::Internal, "mongodb_tls", format!("TLS: {msg}"));
+    if cfg.skip_verify == Some(true) && cfg.ca_cert.is_some() {
+        return Err(tls_err(
+            "skip_verify=true cannot be combined with ca_cert: certificate verification \
+             would be disabled while a trust anchor is configured"
+                .into(),
+        ));
+    }
+    if cfg.client_cert.is_some() != cfg.client_key.is_some() {
+        return Err(tls_err(
+            "client_cert and client_key must be set together".into(),
+        ));
+    }
+    let mut tls = mongodb::options::TlsOptions::default();
+    if let Some(ca) = &cfg.ca_cert {
+        tls.ca_file_path = Some(std::path::PathBuf::from(ca));
+    }
+    if let Some(skip) = cfg.skip_verify {
+        tls.allow_invalid_certificates = Some(skip);
+    }
+    if let (Some(cert), Some(key)) = (&cfg.client_cert, &cfg.client_key) {
+        tls.cert_key_file_path = Some(if cert == key {
+            std::path::PathBuf::from(cert)
+        } else {
+            combine_cert_key(cert, key).map_err(tls_err)?
+        });
+    }
+    options.tls = Some(mongodb::options::Tls::Enabled(tls));
+    Ok(())
 }
 
 /// `0` 表示显式禁用超时；未配置时为 30 秒。
@@ -79,6 +176,9 @@ impl MongoClient {
         // 池大小走**驱动的旋钮**：本 crate 没有信号量。`None` = 不覆盖，交给驱动默认。
         options.max_pool_size = cfg.max_pool_size;
         options.min_pool_size = cfg.min_pool_size;
+        if let Some(tls) = &cfg.tls {
+            apply_tls(tls, &mut options)?;
+        }
         Ok(options)
     }
 
@@ -237,110 +337,4 @@ impl DocumentClient for MongoClient {
 }
 
 #[cfg(test)]
-mod tests {
-    mod resilience;
-
-    use super::*;
-
-    #[test]
-    fn config_deserializes() {
-        let cfg: MongoConfig = serde_json::from_value(serde_json::json!({
-            "url": "mongodb://localhost:27017",
-            "database": "app",
-        }))
-        .unwrap();
-        assert_eq!(cfg.database, "app");
-    }
-
-    #[tokio::test]
-    async fn from_config_rejects_bad_uri() {
-        let result = MongoClient::from_config(MongoConfig {
-            url: "not-a-valid-uri".into(),
-            database: "app".into(),
-            tls: None,
-            query_timeout_secs: None,
-            breaker: None,
-            max_pool_size: None,
-            min_pool_size: None,
-        })
-        .await;
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn config_missing_url_or_database_is_error() {
-        assert!(serde_json::from_str::<MongoConfig>(r#"{"database":"app"}"#).is_err());
-        assert!(
-            serde_json::from_str::<MongoConfig>(r#"{"url":"mongodb://localhost:27017"}"#).is_err()
-        );
-    }
-
-    /// serde_json i64 → bson i64 → serde_json 的全程保真：超过 f64 精确表示
-    /// 范围的整数不得被 float 转换截断（如 ObjectId 式大 id / 时间戳）。
-    #[test]
-    fn bson_roundtrip_preserves_large_i64_precision() {
-        let v: Value = serde_json::json!({"big": 9_007_199_254_740_993_i64});
-        let doc = bson::to_document(&v).unwrap();
-        let back: Value = serde_json::to_value(doc).unwrap();
-        assert_eq!(back["big"], serde_json::json!(9_007_199_254_740_993_i64));
-    }
-
-    #[test]
-    fn bson_roundtrip_preserves_nested_and_negative() {
-        let v: Value = serde_json::json!({
-            "neg": -42,
-            "f": -0.25,
-            "arr": [1, "two", null],
-            "deep": {"a": {"b": {"c": true}}},
-        });
-        let doc = bson::to_document(&v).unwrap();
-        let back: Value = serde_json::to_value(doc).unwrap();
-        assert_eq!(v, back);
-    }
-
-    /// insert/find/update/delete 的公共输入路径：serde_json::Value →
-    /// bson::Document 往返保真（嵌套、数组、各标量类型、null）。
-    #[test]
-    fn bson_roundtrip_preserves_json_object() {
-        let v: Value = serde_json::json!({
-            "name": "alice",
-            "age": 30,
-            "active": true,
-            "score": 1.5,
-            "tags": ["a", "b", "c"],
-            "nested": {"level": 2, "nil": null},
-            "none": null,
-        });
-        let doc = bson::to_document(&v).unwrap();
-        let back: Value = serde_json::to_value(doc).unwrap();
-        assert_eq!(v, back);
-    }
-
-    /// bson::to_document 要求顶层为文档：null / 数组等非文档值必须报错
-    /// （否则 insert 会拿非法文档直达网络）。
-    #[test]
-    fn bson_to_document_rejects_non_document_top_level() {
-        assert!(bson::to_document(&Value::Null).is_err());
-        assert!(bson::to_document(&serde_json::json!([1, 2, 3])).is_err());
-        assert!(bson::to_document(&Value::from("str")).is_err());
-    }
-
-    /// 错误路径先于网络访问：insert 的 bson 转换失败返回 Error，
-    /// 不发起任何连接（url 指向不可达端口也无妨）。
-    #[tokio::test]
-    async fn insert_rejects_non_document_before_network() {
-        let client = MongoClient::from_config(MongoConfig {
-            url: "mongodb://127.0.0.1:1".into(),
-            database: "app".into(),
-            tls: None,
-            query_timeout_secs: None,
-            breaker: None,
-            max_pool_size: None,
-            min_pool_size: None,
-        })
-        .await
-        .unwrap();
-        let err = client.insert("col", &Value::Null).await.unwrap_err();
-        assert!(err.to_string().contains("mongodb bson:"), "got: {err}");
-    }
-}
+mod tests;

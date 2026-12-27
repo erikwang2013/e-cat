@@ -3,26 +3,28 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tower::{Layer, Service};
+use tracing::Instrument;
 
 /// Initialize structured logging with env filter.
 ///
-/// NOTE: only one subscriber can be installed per process. Do not call this
-/// together with `ecat_tracing_otlp::init` (or any other subscriber init);
-/// the second `init` would panic with "a global default trace dispatcher
-/// has already been set".
+/// No-op if a global subscriber is already installed (for example by
+/// `ecat-logging` or another tracing init), so repeated calls never panic.
 pub fn init(service_name: &str) {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
-    tracing_subscriber::registry()
+    let installed = tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .with(tracing_subscriber::fmt::layer())
-        .init();
+        .try_init()
+        .is_ok();
 
-    tracing::info!(service = service_name, "tracing initialized");
+    if installed {
+        tracing::info!(service = service_name, "tracing initialized");
+    }
 }
 
 /// Tower Layer that creates a request span with trace_id injection.
@@ -83,10 +85,9 @@ where
             span.record("trace_id", id);
         }
         let fut = self.inner.call(req);
-        Box::pin(async move {
-            let _guard = span.enter();
-            fut.await
-        })
+        // 用 Instrument 把 span 绑定到 future 的每次 poll，不能跨 await 持有
+        // span.enter() 的 guard（多线程运行时会把 task 的日志记到别的 span）。
+        Box::pin(fut.instrument(span))
     }
 }
 
@@ -99,8 +100,17 @@ pub fn extract_trace_id(headers: &http::HeaderMap) -> Option<String> {
         .get(ecat_metadata::TRACE_ID)
         .or_else(|| headers.get("traceparent"))
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= MAX_TRACE_ID_LEN
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+        })
+        .map(str::to_string)
 }
+
+/// 客户端可任意填写 trace id 头；限制长度与字符集，避免无界值进入 span/日志。
+const MAX_TRACE_ID_LEN: usize = 128;
 
 /// Inject trace_id into a header map for downstream calls.
 ///
@@ -225,6 +235,30 @@ mod tests {
         assert_eq!(extract_trace_id(&headers).as_deref(), Some("t1"));
     }
 
+    #[test]
+    fn extract_rejects_oversized_and_unsafe_trace_ids() {
+        let mut headers = http::HeaderMap::new();
+        let max = "a".repeat(128);
+        headers.insert(ecat_metadata::TRACE_ID, max.parse().unwrap());
+        assert_eq!(extract_trace_id(&headers).as_deref(), Some(max.as_str()));
+
+        headers.insert(ecat_metadata::TRACE_ID, "a".repeat(129).parse().unwrap());
+        assert_eq!(extract_trace_id(&headers), None);
+
+        headers.insert(ecat_metadata::TRACE_ID, "bad value!".parse().unwrap());
+        assert_eq!(extract_trace_id(&headers), None);
+
+        headers.insert(ecat_metadata::TRACE_ID, "".parse().unwrap());
+        assert_eq!(extract_trace_id(&headers), None);
+    }
+
+    #[test]
+    fn init_is_idempotent_and_skips_when_subscriber_set() {
+        let _ = crate::attribution_tests::capture_buffer();
+        init("svc-a");
+        init("svc-a");
+    }
+
     #[tokio::test]
     async fn service_preserves_response() {
         use tower::ServiceExt;
@@ -315,5 +349,134 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), http::StatusCode::OK);
+    }
+}
+
+#[cfg(test)]
+mod attribution_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    #[derive(Clone)]
+    struct SvcName(String);
+
+    struct SpanServiceVisitor(Option<String>);
+    impl tracing::field::Visit for SpanServiceVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "service" && self.0.is_none() {
+                self.0 = Some(format!("{value:?}").trim_matches('"').to_string());
+            }
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "service" {
+                self.0 = Some(value.to_string());
+            }
+        }
+    }
+
+    struct TagVisitor(Option<String>);
+    impl tracing::field::Visit for TagVisitor {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "tag" {
+                self.0 = Some(value.to_string());
+            }
+        }
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "tag" {
+                self.0 = Some(format!("{value:?}").trim_matches('"').to_string());
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct EventCapture(Arc<Mutex<Vec<(Option<String>, Option<String>)>>>);
+
+    impl<S> tracing_subscriber::Layer<S> for EventCapture
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a> + 'static,
+    {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            id: &tracing::span::Id,
+            ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut v = SpanServiceVisitor(None);
+            attrs.record(&mut v);
+            if let (Some(span), Some(svc)) = (ctx.span(id), v.0) {
+                span.extensions_mut().insert(SvcName(svc));
+            }
+        }
+
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut tag = TagVisitor(None);
+            event.record(&mut tag);
+            // event.parent() 只返回显式 parent；普通事件是 context 派生的，
+            // 需用 event_span 解析当前 span。
+            let svc = ctx
+                .event_span(event)
+                .and_then(|span| span.extensions().get::<SvcName>().map(|s| s.0.clone()));
+            self.0.lock().unwrap().push((svc, tag.0));
+        }
+    }
+
+    pub(super) fn capture_buffer() -> Arc<Mutex<Vec<(Option<String>, Option<String>)>>> {
+        static BUF: OnceLock<Arc<Mutex<Vec<(Option<String>, Option<String>)>>>> = OnceLock::new();
+        BUF.get_or_init(|| {
+            use tracing_subscriber::layer::SubscriberExt;
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let subscriber = tracing_subscriber::registry().with(EventCapture(buf.clone()));
+            // 已有全局 subscriber 时忽略安装失败
+            let _ = tracing::subscriber::set_global_default(subscriber);
+            buf
+        })
+        .clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spans_follow_their_own_future_across_await() {
+        use tower::ServiceExt;
+
+        let buf = capture_buffer();
+        buf.lock().unwrap().clear();
+
+        let svc_a = TracingLayer::new("mt-svc-a").layer(tower::service_fn(
+            |_req: http::Request<()>| async move {
+                tracing::info!(tag = "mt-a-start");
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                tracing::info!(tag = "mt-a-end");
+                Ok::<_, std::convert::Infallible>(http::Response::new(()))
+            },
+        ));
+        let svc_b = TracingLayer::new("mt-svc-b").layer(tower::service_fn(
+            |_req: http::Request<()>| async move {
+                tracing::info!(tag = "mt-b-start");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                tracing::info!(tag = "mt-b-end");
+                Ok::<_, std::convert::Infallible>(http::Response::new(()))
+            },
+        ));
+        let req = || http::Request::builder().body(()).unwrap();
+        let (_a, _b) = tokio::join!(svc_a.oneshot(req()), svc_b.oneshot(req()));
+
+        let events = buf.lock().unwrap().clone();
+        let find = |tag: &str| {
+            events
+                .iter()
+                .find(|(_, t)| t.as_deref() == Some(tag))
+                .and_then(|(s, _)| s.clone())
+        };
+        assert_eq!(find("mt-a-start").as_deref(), Some("mt-svc-a"));
+        assert_eq!(find("mt-b-start").as_deref(), Some("mt-svc-b"));
+        assert_eq!(
+            find("mt-a-end").as_deref(),
+            Some("mt-svc-a"),
+            "span must stay with its future across await"
+        );
+        assert_eq!(find("mt-b-end").as_deref(), Some("mt-svc-b"));
     }
 }

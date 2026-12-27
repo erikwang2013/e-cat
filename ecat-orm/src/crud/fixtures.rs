@@ -100,9 +100,13 @@ impl SqlExecutor for Spy {
     fn dialect(&self) -> Dialect {
         self.dialect
     }
+
+    async fn begin_transaction(&self) -> Result<Option<Transaction>, RdbmsError> {
+        RdbmsClient::transaction(self).await.map(Some)
+    }
 }
 
-/// 建一个**真实**的内存 SQLite 客户端。单连接 + 共享缓存：多连接池下每条
+/// 单连接 + 共享缓存：多连接池下每条
 /// 连接是各自独立的空库，前一条连接建的表后续连接看不到。
 /// 只给「数据真的落库了吗」这类测试用（假 executor 答不了这个问题）。
 pub(crate) async fn mem_sqlite(name: &str) -> ecat_data_sqlx::SqlxClient {

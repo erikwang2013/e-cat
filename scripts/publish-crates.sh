@@ -61,9 +61,16 @@ total=${#names[@]}
 if (( total == 0 )); then log "没有待发布的 crate。"; exit 0; fi
 log "== 待发布 $total 个 crate | 日志 $LOG | 退避 ${INTERVAL}s"
 
-already_published() { # name version
-  curl -sf --max-time 20 -H "User-Agent: $UA" \
-    "https://crates.io/api/v1/crates/$1/$2" >/dev/null 2>&1
+# 返回 0=已发布(200)，1=未发布(404)，2=查询失败（网络/其它状态码）
+published_state() { # name version
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -H "User-Agent: $UA" \
+    "https://crates.io/api/v1/crates/$1/$2") || return 2
+  case "$code" in
+    200) return 0 ;;
+    404) return 1 ;;
+    *) return 2 ;;
+  esac
 }
 
 # 429 响应里 crates.io 会给出确切的重试时刻，例如：
@@ -83,6 +90,7 @@ retry_after() { # <cargo 输出> -> 秒数
 remaining=$total
 stalls=0
 wait_seconds=$INTERVAL
+failed=()
 
 while (( remaining > 0 )); do
   progressed=0
@@ -91,7 +99,13 @@ while (( remaining > 0 )); do
     [[ -n "${done[$name]:-}" ]] && continue
     version="${ver[$name]}"
 
-    if already_published "$name" "$version"; then
+    published_state "$name" "$version"
+    state=$?
+    if (( state == 2 )); then
+      log "ERR     $name —— crates.io 状态查询失败（非 200/404），中止"
+      exit 1
+    fi
+    if (( state == 0 )); then
       log "skip    $name $version（crates.io 上已存在）"
       done[$name]=1; ((remaining--)); continue
     fi
@@ -138,6 +152,7 @@ while (( remaining > 0 )); do
       *)
         log "FAIL    $name $version"
         printf '%s\n' "$out" | tail -12 | tee -a "$LOG"
+        failed+=("$name $version")
         done[$name]=1; ((remaining--)) ;;   # 真实错误，不再重试
     esac
   done
@@ -160,4 +175,9 @@ while (( remaining > 0 )); do
   fi
 done
 
+if (( ${#failed[@]} > 0 )); then
+  log "== 失败 ${#failed[@]} 个 crate："
+  for item in "${failed[@]}"; do log "   - $item"; done
+  exit 1
+fi
 log "== 全部完成。日志：$LOG"

@@ -6,8 +6,11 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+/// 单个健康检查的超时：依赖挂死时 /ready 必须返回 503 而非永久挂起。
+const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[async_trait]
 pub trait HealthCheck: Send + Sync {
@@ -17,7 +20,7 @@ pub trait HealthCheck: Send + Sync {
 
 #[derive(Clone, Default)]
 pub struct HealthRegistry {
-    checks: Arc<RwLock<HashMap<String, Box<dyn HealthCheck>>>>,
+    checks: Arc<RwLock<HashMap<String, Arc<dyn HealthCheck>>>>,
 }
 
 impl HealthRegistry {
@@ -27,7 +30,12 @@ impl HealthRegistry {
 
     pub fn with_check(self, check: impl HealthCheck + 'static) -> Self {
         let name = check.name().to_string();
-        self.checks.blocking_write().insert(name, Box::new(check));
+        // std::sync::RwLock：同步写锁可在任意上下文调用，不像 tokio 的
+        // blocking_write() 会在 runtime 内 panic。
+        self.checks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name, Arc::new(check));
         self
     }
 
@@ -39,25 +47,35 @@ impl HealthRegistry {
         }
 
         async fn readiness(
-            state: Arc<RwLock<HashMap<String, Box<dyn HealthCheck>>>>,
+            state: Arc<RwLock<HashMap<String, Arc<dyn HealthCheck>>>>,
         ) -> impl IntoResponse {
-            let checks = state.read().await;
-            if checks.is_empty() {
-                return (StatusCode::OK, "no checks registered").into_response();
-            }
+            // 快照检查列表后立即释放锁，await 期间不持有锁。
+            let checks: Vec<Arc<dyn HealthCheck>> = {
+                let guard = state.read().unwrap_or_else(|e| e.into_inner());
+                if guard.is_empty() {
+                    return (StatusCode::OK, "no checks registered").into_response();
+                }
+                guard.values().cloned().collect()
+            };
 
             let mut results = Vec::with_capacity(checks.len());
-            for check in checks.values() {
-                match check.check().await {
-                    Ok(()) => results.push(CheckResult {
-                        name: check.name().to_string(),
+            for check in checks {
+                let name = check.name().to_string();
+                match tokio::time::timeout(CHECK_TIMEOUT, check.check()).await {
+                    Ok(Ok(())) => results.push(CheckResult {
+                        name,
                         status: "ok",
                         error: None,
                     }),
-                    Err(e) => results.push(CheckResult {
-                        name: check.name().to_string(),
+                    Ok(Err(e)) => results.push(CheckResult {
+                        name,
                         status: "fail",
                         error: Some(e),
+                    }),
+                    Err(_) => results.push(CheckResult {
+                        name,
+                        status: "fail",
+                        error: Some(format!("timed out after {}s", CHECK_TIMEOUT.as_secs())),
                     }),
                 }
             }
@@ -174,10 +192,11 @@ mod tests {
         (status, String::from_utf8_lossy(&body).to_string())
     }
 
-    // with_check 内部用 blocking_write，不能在 tokio runtime 内调用；
-    // 先同步构建 registry，再在 runtime 里 block_on 路由调用。
+    // 通过 std::sync::RwLock 加写锁，可在任意上下文安全调用；此处保留
+    // 同步构造 + 路由调用的回归路径，并启用 time 驱动供 readiness 超时使用。
     fn run(reg: HealthRegistry, uri: &str) -> (StatusCode, String) {
         let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .unwrap();
         rt.block_on(get(reg.into_router(), uri))
@@ -227,5 +246,24 @@ mod tests {
         let (status, body) = get(reg.into_router(), "/ready").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("no checks registered"));
+    }
+
+    #[tokio::test]
+    async fn with_check_in_async_context_does_not_panic() {
+        let reg = HealthRegistry::new()
+            .with_check(FnCheck::new("db", || async { Ok(()) }))
+            .with_check(FnCheck::new("cache", || async { Ok(()) }));
+        let (status, _) = get(reg.into_router(), "/ready").await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hanging_check_times_out_with_503() {
+        let reg = HealthRegistry::new().with_check(FnCheck::new("hang", || async {
+            std::future::pending::<Result<(), String>>().await
+        }));
+        let (status, body) = get(reg.into_router(), "/ready").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("timed out"), "got: {body}");
     }
 }

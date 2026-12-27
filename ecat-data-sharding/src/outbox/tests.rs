@@ -7,6 +7,8 @@ use time::{Duration, OffsetDateTime};
 
 use super::{OutboxRecord, OutboxStatus, OutboxStore, fmt_ts, parse_ts};
 
+mod token;
+
 /// 单连接池：`sqlite::memory:` 的库随连接存在，多连接会各看各的空库。
 async fn fresh_store() -> OutboxStore {
     let params = PoolParams {
@@ -29,7 +31,16 @@ fn record(id: &str) -> OutboxRecord {
         status: OutboxStatus::Pending,
         attempts: 0,
         next_attempt_at: OffsetDateTime::now_utc() - Duration::seconds(1),
+        claimed_at: None,
     }
+}
+
+fn token(rec: &OutboxRecord) -> (u32, OffsetDateTime) {
+    (
+        rec.attempts,
+        rec.claimed_at
+            .expect("claimed record must carry claimed_at"),
+    )
 }
 
 fn ids(records: &[OutboxRecord]) -> Vec<&str> {
@@ -82,6 +93,7 @@ async fn outbox_append_then_claim_returns_pending() {
     // claim 返回的是已领取的记录：调用方此刻持有租约。
     assert_eq!(claimed[0].status, OutboxStatus::Processing);
     assert_eq!(claimed[0].attempts, 0);
+    assert!(claimed[0].claimed_at.is_some());
 
     // 租约未过期，同一条记录不会被再次领取。
     assert!(
@@ -221,10 +233,14 @@ async fn outbox_stale_processing_is_reclaimed() {
 async fn outbox_mark_done_is_idempotent() {
     let store = fresh_store().await;
     store.append(&record("a")).await.unwrap();
-    store.claim(10, Duration::minutes(1)).await.unwrap();
+    let claimed = store.claim(10, Duration::minutes(1)).await.unwrap();
+    let (attempts, claimed_at) = token(&claimed[0]);
 
-    store.mark_done("a").await.unwrap();
-    store.mark_done("a").await.unwrap();
+    assert!(store.mark_done("a", attempts, claimed_at).await.unwrap());
+    assert!(
+        !store.mark_done("a", attempts, claimed_at).await.unwrap(),
+        "second mark_done with same token is a no-op"
+    );
     assert_eq!(status_and_attempts(&store, "a").await.0, "done");
     assert!(
         store
@@ -240,9 +256,15 @@ async fn outbox_mark_done_is_idempotent() {
 async fn outbox_mark_failed_increments_attempts_and_sets_next_attempt() {
     let store = fresh_store().await;
     store.append(&record("a")).await.unwrap();
-    store.claim(10, Duration::minutes(1)).await.unwrap();
+    let claimed = store.claim(10, Duration::minutes(1)).await.unwrap();
+    let (attempts, claimed_at) = token(&claimed[0]);
 
-    store.mark_failed("a", Duration::minutes(5)).await.unwrap();
+    assert!(
+        store
+            .mark_failed("a", attempts, claimed_at, Duration::minutes(5))
+            .await
+            .unwrap()
+    );
     let (status, attempts) = status_and_attempts(&store, "a").await;
     assert_eq!(status, "failed");
     assert_eq!(attempts, 1);
@@ -279,7 +301,15 @@ async fn outbox_mark_failed_increments_attempts_and_sets_next_attempt() {
     assert_eq!(ids(&retried), ["a"]);
     assert_eq!(retried[0].attempts, 1);
 
-    store.mark_failed("a", Duration::minutes(5)).await.unwrap();
+    store
+        .mark_failed(
+            "a",
+            token(&retried[0]).0,
+            token(&retried[0]).1,
+            Duration::minutes(5),
+        )
+        .await
+        .unwrap();
     assert_eq!(
         status_and_attempts(&store, "a").await,
         ("failed".to_owned(), 2)
@@ -302,11 +332,17 @@ async fn outbox_mark_failed_increments_attempts_and_sets_next_attempt() {
 async fn outbox_mark_failed_does_not_revive_done() {
     let store = fresh_store().await;
     store.append(&record("a")).await.unwrap();
-    store.claim(10, Duration::minutes(1)).await.unwrap();
-    store.mark_done("a").await.unwrap();
+    let claimed = store.claim(10, Duration::minutes(1)).await.unwrap();
+    let (attempts, claimed_at) = token(&claimed[0]);
+    store.mark_done("a", attempts, claimed_at).await.unwrap();
 
     // 迟到的失败上报（租约过期后才回来）不能把已完成的工作翻回 Failed 重新入队。
-    store.mark_failed("a", Duration::ZERO).await.unwrap();
+    assert!(
+        !store
+            .mark_failed("a", attempts, claimed_at, Duration::ZERO)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         status_and_attempts(&store, "a").await,
         ("done".to_owned(), 0)
@@ -325,7 +361,8 @@ async fn outbox_mark_failed_does_not_revive_done() {
 async fn outbox_mark_done_does_not_revive_reclaimed() {
     let store = fresh_store().await;
     store.append(&record("a")).await.unwrap();
-    store.claim(10, Duration::hours(1)).await.unwrap();
+    let claimed = store.claim(10, Duration::hours(1)).await.unwrap();
+    let (attempts, claimed_at) = token(&claimed[0]);
 
     // 租约过期，另一实例把行回收成 Pending（attempts + 1、进入退避）。
     let old = OffsetDateTime::now_utc() - Duration::hours(2);
@@ -353,7 +390,10 @@ async fn outbox_mark_done_does_not_revive_reclaimed() {
     );
 
     // 迟到的 mark_done（原 worker 在回收后才回来）不能把重投中的行翻成 Done 丢掉。
-    store.mark_done("a").await.unwrap();
+    assert!(
+        !store.mark_done("a", attempts, claimed_at).await.unwrap(),
+        "stale claim token must not mark done"
+    );
     assert_eq!(
         status_and_attempts(&store, "a").await,
         ("pending".to_owned(), 1)
@@ -405,10 +445,20 @@ async fn outbox_pending_count_counts_not_done() {
     // 造出四种状态各一行：1 条留在 Pending，其余依次领取/完成/失败。
     store.claim(1, Duration::minutes(1)).await.unwrap();
     let done = store.claim(1, Duration::minutes(1)).await.unwrap();
-    store.mark_done(&done[0].id).await.unwrap();
-    let failed = store.claim(1, Duration::minutes(1)).await.unwrap();
+    let (done_attempts, done_claimed_at) = token(&done[0]);
     store
-        .mark_failed(&failed[0].id, Duration::minutes(5))
+        .mark_done(&done[0].id, done_attempts, done_claimed_at)
+        .await
+        .unwrap();
+    let failed = store.claim(1, Duration::minutes(1)).await.unwrap();
+    let (failed_attempts, failed_claimed_at) = token(&failed[0]);
+    store
+        .mark_failed(
+            &failed[0].id,
+            failed_attempts,
+            failed_claimed_at,
+            Duration::minutes(5),
+        )
         .await
         .unwrap();
 

@@ -25,10 +25,13 @@ spec:
             - name: MYSQL_ROOT_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.existingSecret }}
+                  name: {{ required "existingSecret is required" .Values.existingSecret }}
                   key: mysql-root-password
             - name: MYSQL_DATABASE
               value: {{ .Values.mysql.database | quote }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/mysql
           readinessProbe:
             exec:
               command:
@@ -37,6 +40,41 @@ spec:
                 - mysqladmin ping -h 127.0.0.1 -uroot -p"$MYSQL_ROOT_PASSWORD"
             initialDelaySeconds: 10
             periodSeconds: 5
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - mysqladmin ping -h 127.0.0.1 -uroot -p"$MYSQL_ROOT_PASSWORD"
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          {{- with .Values.mysql.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: data
+          {{- if .Values.mysql.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ .Chart.Name }}-mysql-data
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+{{- if .Values.mysql.persistence.enabled }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .Chart.Name }}-mysql-data
+  labels:
+    app: {{ .Chart.Name }}-mysql
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ .Values.mysql.persistence.size }}
+{{- end }}
 ---
 apiVersion: v1
 kind: Service

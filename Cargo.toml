@@ -3,7 +3,6 @@ members = [
     "ecat-protos",
     "ecat-errors",
     "ecat-metadata",
-    "ecat-encoding",
     "ecat-lock",
     "ecat-logging",
     "ecat-transport",

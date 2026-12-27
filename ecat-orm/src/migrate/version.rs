@@ -58,8 +58,8 @@ pub(crate) async fn ensure_version_table<X: SqlExecutor + ?Sized>(db: &X) -> Res
     let spec = lookup(dialect);
     if spec.needs_exists_check_before_create() {
         let sql = format!(
-            "SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = {}",
-            spec.placeholder(1)
+            "SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = {} AND TABLE_SCHEMA = SCHEMA_NAME()",
+            spec.placeholder_typed(1, Some(ColType::Text))
         );
         let rows = db.query_with(&sql, &[Value::String(TABLE.into())]).await?;
         if !rows.is_empty() {
@@ -95,7 +95,10 @@ pub(crate) async fn record<X: SqlExecutor + ?Sized>(
         .map(|c| spec.quote(c))
         .join(", ");
     let ph = (1..=COLS.len())
-        .map(|i| spec.placeholder(i))
+        .map(|i| {
+            let ty = COLS.get(i - 1).map(|c| c.ty);
+            spec.placeholder_typed(i, ty)
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!("INSERT INTO {} ({cols}) VALUES ({ph})", spec.quote(TABLE));
@@ -112,7 +115,7 @@ pub(crate) async fn remove<X: SqlExecutor + ?Sized>(db: &X, version: i64) -> Res
         "DELETE FROM {} WHERE {} = {}",
         spec.quote(TABLE),
         spec.quote("version"),
-        spec.placeholder(1)
+        spec.placeholder_typed(1, Some(ColType::I64))
     );
     db.execute_with(&sql, &[json!(version)]).await?;
     Ok(())

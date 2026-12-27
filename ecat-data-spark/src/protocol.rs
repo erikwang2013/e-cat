@@ -210,6 +210,25 @@ mod tests {
     }
 
     #[test]
+    fn json_payload_preserves_column_order() {
+        let rows = output(json!({
+            "status": "ok",
+            "data": {"application/json": r#"[{"b":1,"a":2}]"#}
+        }))
+        .rows()
+        .unwrap();
+        assert_eq!(rows[0].columns(), ["b", "a"]);
+
+        let rows = output(json!({
+            "status": "ok",
+            "data": {"application/json": [{"z": 1, "a": 2}]}
+        }))
+        .rows()
+        .unwrap();
+        assert_eq!(rows[0].columns(), ["z", "a"]);
+    }
+
+    #[test]
     fn text_plain_lines_become_single_column_rows() {
         let rows = output(json!({"status": "ok", "data": {"text/plain": "alpha\n\nbeta"}}))
             .rows()

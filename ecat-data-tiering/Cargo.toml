@@ -35,16 +35,16 @@ yaml_serde = "0.10"
 # 冷层 sink 可选后端；默认不把 reqwest/ecat-tls 拖进默认依赖树。
 ecat-data-clickhouse = { version = "10.0.0", path = "../ecat-data-clickhouse", optional = true }
 ecat-data-s3 = { version = "10.0.0", path = "../ecat-data-s3", optional = true }
-# 冷 chunk NDJSON 的 SHA-256（clickhouse / s3 feature 用）。
-sha2 = { workspace = true, optional = true }
+# 冷 chunk / 热分区规范 NDJSON 的 SHA-256（archive 与 sink 共用）。
+sha2.workspace = true
 # 可选：`health` feature 的 readyz 探针；默认不进依赖树。
 ecat-health = { workspace = true, optional = true }
 # 可选：`cli` feature 的 SqlxConfig/SqlxClient 接线。
 ecat-data-sqlx = { workspace = true, optional = true }
 
 [features]
-clickhouse = ["dep:ecat-data-clickhouse", "dep:sha2", "tokio/sync"]
-s3 = ["dep:ecat-data-s3", "dep:sha2"]
+clickhouse = ["dep:ecat-data-clickhouse", "tokio/sync"]
+s3 = ["dep:ecat-data-s3"]
 health = ["dep:ecat-health"]
 cli = ["dep:ecat-data-sqlx"]
 

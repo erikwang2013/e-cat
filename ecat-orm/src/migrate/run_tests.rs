@@ -178,7 +178,8 @@ async fn mssql_checks_information_schema_before_creating_the_version_table() {
     assert_eq!(
         calls[0],
         (
-            "SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = @P1".to_string(),
+            "SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = @P1 AND TABLE_SCHEMA = SCHEMA_NAME()"
+                .to_string(),
             vec![json!("_ecat_migrations")],
         )
     );
@@ -261,4 +262,97 @@ async fn version_rows_round_trip() {
         time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339).is_ok(),
         "applied_at 应是 RFC3339 文本，得到 {raw:?}"
     );
+}
+
+/// 重复版本号在解析阶段就被拒：既不发 DDL，也不建版本行。
+#[tokio::test]
+async fn duplicate_versions_are_rejected_before_any_ddl_runs() {
+    let db = mem_sqlite("migrate-dup").await;
+    let m = Migrator::new(&db)
+        .add("001_a", make("a"))
+        .add("001_b", make("b"));
+    let e = m.run().await.unwrap_err();
+    assert!(
+        matches!(e, OrmError::DuplicateMigrationVersion(1)),
+        "got: {e:?}"
+    );
+    assert!(db.query("SELECT 1 FROM a").await.is_err());
+    assert!(db.query("SELECT 1 FROM b").await.is_err());
+    let e = m.status().await.unwrap_err();
+    assert!(
+        matches!(e, OrmError::DuplicateMigrationVersion(1)),
+        "status 也要拒重复: {e:?}"
+    );
+}
+
+/// 迁移 DDL 与版本记录在同一事务里：记录失败时 DDL 必须一起回滚。
+#[tokio::test]
+async fn ddl_and_version_record_are_atomic_on_a_real_database() {
+    let db = mem_sqlite("migrate-atomic").await;
+    // 预建缺 name 列的版本表：DDL 成功后的 record 必然失败。
+    db.execute("CREATE TABLE _ecat_migrations (version INTEGER PRIMARY KEY)")
+        .await
+        .unwrap();
+    let m = Migrator::new(&db).add("001_a", make("a"));
+    let e = m.run().await.unwrap_err();
+    assert!(matches!(e, OrmError::Rdbms(_)), "got: {e:?}");
+    assert!(
+        db.query("SELECT 1 FROM a").await.is_err(),
+        "DDL 必须随事务回滚"
+    );
+    let rows = db
+        .query("SELECT version FROM _ecat_migrations")
+        .await
+        .unwrap_or_default();
+    assert!(rows.is_empty());
+}
+
+#[tokio::test]
+async fn postgres_lock_uses_a_transaction_scoped_advisory_lock() {
+    let spy = spy(Dialect::Postgres, 0);
+    lock::acquire(&spy).await.unwrap();
+    lock::release(&spy).await.unwrap();
+    let sqls: Vec<String> = spy.calls().into_iter().map(|(s, _)| s).collect();
+    assert_eq!(sqls, vec!["SELECT pg_advisory_xact_lock(7474680111)"]);
+}
+
+#[tokio::test]
+async fn mysql_lock_acquires_and_releases_the_named_lock() {
+    let spy = spy(Dialect::MySql, 0);
+    spy.rows
+        .lock()
+        .unwrap()
+        .push(Row::new(vec!["acquired".into()], vec![json!(1)]));
+    lock::acquire(&spy).await.unwrap();
+    lock::release(&spy).await.unwrap();
+    let sqls: Vec<String> = spy.calls().into_iter().map(|(s, _)| s).collect();
+    assert_eq!(
+        sqls,
+        vec![
+            "SELECT GET_LOCK('ecat_migrations', 30) AS acquired",
+            "SELECT RELEASE_LOCK('ecat_migrations')",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn mysql_lock_timeout_is_an_error() {
+    let spy = spy(Dialect::MySql, 0);
+    spy.rows
+        .lock()
+        .unwrap()
+        .push(Row::new(vec!["acquired".into()], vec![json!(0)]));
+    assert!(
+        lock::acquire(&spy).await.is_err(),
+        "GET_LOCK 返回 0 表示超时，必须报错"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_lock_upgrades_the_transaction_with_a_write_statement() {
+    let spy = spy(Dialect::Sqlite, 0);
+    lock::acquire(&spy).await.unwrap();
+    lock::release(&spy).await.unwrap();
+    let (sql, _) = spy.calls().pop().expect("应有一条写语句");
+    assert_eq!(sql, "DELETE FROM \"_ecat_migrations\" WHERE 0");
 }

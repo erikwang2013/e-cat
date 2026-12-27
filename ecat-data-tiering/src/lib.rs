@@ -1,6 +1,7 @@
 // Copyright (c) 2026 erik <erik@erik.xyz> — https://erik.xyz
 //! 冷热分层：配置与校验、归档任务状态机、归档主循环、冷层 sink 抽象与跨边界查询。
 mod archive;
+mod checksum;
 #[cfg(feature = "cli")]
 pub mod cli;
 mod config;

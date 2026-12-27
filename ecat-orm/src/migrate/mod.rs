@@ -15,11 +15,12 @@
 //! 迁移是**一条 SQL**：方言在 `run()` / `down()` 时才由连接的 `dialect()` 决定
 //! （见 [`MigrationBuilder`]），所以同一份迁移列表换库不用重写。
 
-use ecat_data::{Dialect, SqlExecutor};
+use ecat_data::{Dialect, SqlExecutor, Transaction};
 
 use crate::error::OrmError;
 
 mod ddl;
+mod lock;
 mod version;
 
 use ddl::parse_version;
@@ -167,21 +168,29 @@ impl<'a, X: SqlExecutor + ?Sized> Migrator<'a, X> {
         self
     }
 
-    /// 已注册迁移的版本号（含重复、含乱序 —— 对比交给 [`classify`]）。
+    /// 已注册迁移的版本号（可乱序 —— 对比交给 [`classify`]）；重复版本号报错。
     fn known_versions(&self) -> Result<Vec<i64>, OrmError> {
-        self.declared
-            .iter()
-            .map(|(name, _)| parse_version(name))
-            .collect()
+        let mut seen = Vec::with_capacity(self.declared.len());
+        for (name, _) in &self.declared {
+            let v = parse_version(name)?;
+            if seen.contains(&v) {
+                return Err(OrmError::DuplicateMigrationVersion(v));
+            }
+            seen.push(v);
+        }
+        Ok(seen)
     }
 
-    /// 已注册迁移 + 按当前连接的方言解析出的 SQL。
+    /// 已注册迁移 + 按当前连接的方言解析出的 SQL。重复版本号在解析前就拒掉。
     fn resolve(&self) -> Result<Vec<Migration>, OrmError> {
+        let versions = self.known_versions()?;
         let dialect = self.db.dialect();
-        self.declared
+        Ok(self
+            .declared
             .iter()
-            .map(|(name, b)| Ok(b.build(parse_version(name)?, name.clone(), dialect)))
-            .collect()
+            .zip(versions)
+            .map(|((name, b), v)| b.build(v, name.clone(), dialect))
+            .collect())
     }
 
     /// 对比版本表与已注册的迁移。
@@ -201,15 +210,41 @@ impl<'a, X: SqlExecutor + ?Sized> Migrator<'a, X> {
     /// 已成功的前面几条保持已应用（迁移不是原子的，版本表就是账本）。
     pub async fn run(&self) -> Result<(), OrmError> {
         version::ensure_version_table(self.db).await?;
-        let applied = version::read_applied(self.db).await?;
         let mut migrations = self.resolve()?;
         migrations.sort_by_key(|m| m.version);
+        for (i, m) in migrations.iter().enumerate() {
+            let Some(tx) = self.db.begin_transaction().await.map_err(OrmError::Rdbms)? else {
+                // 无事务能力的 executor：退回直连，从当前项继续。
+                return self.run_direct(&migrations[i..]).await;
+            };
+            let res = async {
+                lock::acquire(&tx).await?;
+                let applied = version::read_applied(&tx).await?;
+                if applied.contains(&m.version) {
+                    return Ok(());
+                }
+                self.apply(&tx, m, &m.sql).await?;
+                version::record(&tx, m.version, &m.name).await?;
+                Ok(())
+            }
+            .await;
+            let rel = lock::release(&tx).await;
+            settle_migration(tx, res).await?;
+            rel?;
+        }
+        Ok(())
+    }
+
+    /// 无事务 executor 的 `run` 路径：逐条执行并更新内存 applied 集。
+    async fn run_direct(&self, migrations: &[Migration]) -> Result<(), OrmError> {
+        let mut applied = version::read_applied(self.db).await?;
         for m in migrations {
             if applied.contains(&m.version) {
                 continue;
             }
-            self.apply(&m, &m.sql).await?;
+            self.apply(self.db, m, &m.sql).await?;
             version::record(self.db, m.version, &m.name).await?;
+            applied.push(m.version);
         }
         Ok(())
     }
@@ -221,31 +256,69 @@ impl<'a, X: SqlExecutor + ?Sized> Migrator<'a, X> {
     /// 没带反向 SQL 的返回 [`OrmError::MigrationIrreversible`]。
     pub async fn down(&self, version: i64) -> Result<(), OrmError> {
         version::ensure_version_table(self.db).await?;
+        let migrations = self.resolve()?;
+        let Some(tx) = self.db.begin_transaction().await.map_err(OrmError::Rdbms)? else {
+            return self.down_direct(&migrations, version).await;
+        };
+        let res = async {
+            lock::acquire(&tx).await?;
+            let applied = version::read_applied(&tx).await?;
+            if !applied.contains(&version) {
+                return Err(OrmError::MigrationNotApplied(version));
+            }
+            let m = migrations
+                .iter()
+                .find(|m| m.version == version)
+                .ok_or(OrmError::MigrationNotApplied(version))?;
+            let reverse = m.reverse()?;
+            self.apply(&tx, m, reverse).await?;
+            version::remove(&tx, version).await?;
+            Ok(())
+        }
+        .await;
+        let rel = lock::release(&tx).await;
+        settle_migration(tx, res).await?;
+        rel
+    }
+
+    async fn down_direct(&self, migrations: &[Migration], version: i64) -> Result<(), OrmError> {
         let applied = version::read_applied(self.db).await?;
         if !applied.contains(&version) {
             return Err(OrmError::MigrationNotApplied(version));
         }
-        let migrations = self.resolve()?;
         let m = migrations
             .iter()
             .find(|m| m.version == version)
             .ok_or(OrmError::MigrationNotApplied(version))?;
         let reverse = m.reverse()?;
-        self.apply(m, reverse).await?;
+        self.apply(self.db, m, reverse).await?;
         version::remove(self.db, version).await
     }
 
     /// 执行一条迁移 SQL，失败时**包上版本号与名字** —— 只报原始 SQL 错误的话，
     /// 在几十条迁移里定位不到是哪一条炸的。
-    async fn apply(&self, m: &Migration, sql: &str) -> Result<(), OrmError> {
-        self.db
-            .execute(sql)
-            .await
-            .map_err(|e| OrmError::Migration {
-                version: m.version,
-                name: m.name.clone(),
-                source: Box::new(OrmError::Rdbms(e)),
-            })?;
+    async fn apply<Y: SqlExecutor + ?Sized>(
+        &self,
+        db: &Y,
+        m: &Migration,
+        sql: &str,
+    ) -> Result<(), OrmError> {
+        db.execute(sql).await.map_err(|e| OrmError::Migration {
+            version: m.version,
+            name: m.name.clone(),
+            source: Box::new(OrmError::Rdbms(e)),
+        })?;
         Ok(())
+    }
+}
+
+/// 单条迁移事务的收尾：成功提交，失败回滚。
+async fn settle_migration(tx: Transaction, res: Result<(), OrmError>) -> Result<(), OrmError> {
+    match res {
+        Ok(()) => tx.commit().await.map_err(OrmError::Rdbms),
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
     }
 }

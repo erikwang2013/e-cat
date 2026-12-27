@@ -55,6 +55,7 @@ pub(crate) fn update_many_from_values(
     pk: &str,
     set_cols: &[String],
     where_extra: &[String],
+    types: &[ColType],
     n_rows: usize,
 ) -> String {
     let alias = update_many_aliases(spec, pk, set_cols, where_extra).join(", ");
@@ -62,7 +63,7 @@ pub(crate) fn update_many_from_values(
     let rows = (0..n_rows)
         .map(|r| {
             let ph = (0..per_row)
-                .map(|c| spec.placeholder(r * per_row + c + 1))
+                .map(|c| spec.placeholder_typed(r * per_row + c + 1, types.get(c).copied()))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("({ph})")
@@ -118,6 +119,22 @@ pub trait DialectSpec: Send + Sync {
     /// 绑定占位符，1-based。`?` 类方言忽略下标。
     fn placeholder(&self, index: usize) -> String;
 
+    /// 按列类型包装占位符。只有把字符串/字节当文本绑定的方言需要转换：
+    /// PostgreSQL 的 `timestamptz` / `date` / `bytea`（base64 解码）与 MySQL 的
+    /// `BLOB`（base64 解码）；SQLite 原样（走 base64 文本往返）。
+    /// 其它类型直接原样返回。
+    fn cast_placeholder(&self, ph: String, _ty: ColType) -> String {
+        ph
+    }
+
+    /// 带类型的占位符；`ty` 为 `None` 时退化为无类型占位符。
+    fn placeholder_typed(&self, index: usize, ty: Option<ColType>) -> String {
+        match ty {
+            Some(ty) => self.cast_placeholder(self.placeholder(index), ty),
+            None => self.placeholder(index),
+        }
+    }
+
     /// 分页片段。`limit == None` 表示**不限制行数**（只设了 `offset`）——
     /// 此时 `LIMIT` / `FETCH` 必须**整个省略**。
     ///
@@ -126,9 +143,23 @@ pub trait DialectSpec: Send + Sync {
     /// 超出 BIGINT 上限，**真库直接拒收** —— 而 `.offset(n)` 是公开且合法的调用。
     fn limit_clause(&self, limit: Option<u64>, offset: u64, has_order: bool) -> Limit;
 
-    fn insert_plan(&self, table: &str, cols: &[String], pk: &str, n_params: usize) -> InsertPlan;
+    fn insert_plan(
+        &self,
+        table: &str,
+        cols: &[String],
+        types: &[ColType],
+        pk: &str,
+        n_params: usize,
+    ) -> InsertPlan;
 
-    fn upsert(&self, table: &str, cols: &[String], pk: &str, n_params: usize) -> String;
+    fn upsert(
+        &self,
+        table: &str,
+        cols: &[String],
+        types: &[ColType],
+        pk: &str,
+        n_params: usize,
+    ) -> String;
 
     /// 多行 `UPDATE`（`batch::update_many` 用）。`n_rows` 行的**单条**语句 ——
     /// 分块（每块一条）由调用方按 [`DialectSpec::max_params_per_stmt`] 决定。
@@ -143,6 +174,7 @@ pub trait DialectSpec: Send + Sync {
         pk: &str,
         set_cols: &[String],
         where_extra: &[String],
+        types: &[ColType],
         n_rows: usize,
     ) -> String;
 

@@ -41,9 +41,10 @@ impl HttpServer {
 }
 
 impl HttpServer {
-    /// 用户 router 与内置 /metrics 端点合并。
+    /// 用户 router 与内置 /metrics 端点合并（仅在启用 `metrics` feature 时）。
     /// /metrics 为框架保留路径：用户 router 若也定义该路径，merge 会 panic，
     /// 此时捕获 panic、记录 warn 并降级为用户 router（不挂 /metrics）。
+    #[cfg(feature = "metrics")]
     fn merged_router(&self) -> Router {
         let user = self.router.clone().unwrap_or_default();
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -58,6 +59,11 @@ impl HttpServer {
             }
         }
     }
+
+    #[cfg(not(feature = "metrics"))]
+    fn merged_router(&self) -> Router {
+        self.router.clone().unwrap_or_default()
+    }
 }
 
 #[async_trait::async_trait]
@@ -70,13 +76,23 @@ impl TransportServer for HttpServer {
         let shutdown_signal = async move {
             let _ = rx.changed().await;
         };
+        // ConnectInfo 供限流中间件按真实对端 IP 分桶；缺省时所有请求会落入
+        // 同一个共享桶（RateLimitLayer 的 "global" 回退）。
+        let app = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
         if let Some(tls) = &self.tls_config {
             let server_config = build_server_config(tls)?;
             let tls_listener = tls_listener::TlsListener::new(
                 listener,
                 tokio_rustls::TlsAcceptor::from(Arc::new(server_config)),
             );
-            axum::serve(tls_listener, router)
+            // TapIo 让 axum 为自定义 Listener 提供 Connected<SocketAddr>；
+            // 顺带开启 TCP_NODELAY。
+            let tls_listener = tls_listener.tap_io(|stream| {
+                if let Err(error) = stream.get_mut().0.set_nodelay(true) {
+                    tracing::debug!(%error, "failed to set TCP_NODELAY on HTTPS connection");
+                }
+            });
+            axum::serve(tls_listener, app)
                 .with_graceful_shutdown(shutdown_signal)
                 .await?;
         } else {
@@ -87,7 +103,7 @@ impl TransportServer for HttpServer {
                     tracing::debug!(%error, "failed to set TCP_NODELAY on HTTP connection");
                 }
             });
-            axum::serve(listener, router)
+            axum::serve(listener, app)
                 .with_graceful_shutdown(shutdown_signal)
                 .await?;
         }

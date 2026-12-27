@@ -93,7 +93,7 @@ pub fn build_range_sql(
     let from = render_sql_value(&Value::String(from.to_owned()))?;
     let to = render_sql_value(&Value::String(to.to_owned()))?;
     Ok(format!(
-        "SELECT * FROM {table} WHERE {time_col} >= {from} AND {time_col} < {to} \
+        "SELECT * FROM {table} WHERE {time_col} >= {from} AND {time_col} <= {to} \
          ORDER BY {id_col} ASC LIMIT {limit} OFFSET {offset}"
     ))
 }

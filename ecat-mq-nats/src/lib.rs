@@ -26,7 +26,7 @@ fn ensure_crypto_provider() {
     });
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct NatsConfig {
     pub url: String,
     /// 强制 TLS（require_tls）。配合下方 ca/cert/key 文件可做自定义 CA 与
@@ -41,6 +41,29 @@ pub struct NatsConfig {
     pub tls_cert_file: Option<String>,
     #[serde(default)]
     pub tls_key_file: Option<String>,
+}
+
+/// Hide credentials embedded in a URL's userinfo for Debug output.
+fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    match rest.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://***@{host}"),
+        None => url.to_string(),
+    }
+}
+
+impl std::fmt::Debug for NatsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NatsConfig")
+            .field("url", &redact_url(&self.url))
+            .field("tls", &self.tls)
+            .field("tls_ca_file", &self.tls_ca_file)
+            .field("tls_cert_file", &self.tls_cert_file)
+            .field("tls_key_file", &self.tls_key_file)
+            .finish()
+    }
 }
 
 pub struct NatsMq {
@@ -131,7 +154,9 @@ fn build_connect_options(cfg: &NatsConfig) -> Result<async_nats::ConnectOptions,
         }
         _ => builder.with_no_client_auth(),
     };
-    Ok(opts.tls_client_config(tls))
+    // 必须同时 require_tls(true)：只设 tls_client_config 时 `nats://` URL
+    // 仍可能明文连接，客户端证书/CA 形同虚设。`tls://` URL 亦会强制 TLS。
+    Ok(opts.require_tls(true).tls_client_config(tls))
 }
 
 #[async_trait]
@@ -234,7 +259,34 @@ mod tests {
             tls_cert_file: None,
             tls_key_file: None,
         };
-        assert!(build_connect_options(&cfg).is_ok());
+        let opts = build_connect_options(&cfg).unwrap();
+        // require_tls(true) 必须生效：nats:// + tls:true 不得退回明文。
+        assert!(
+            format!("{opts:?}").contains("\"tls_required\": true"),
+            "got: {opts:?}"
+        );
+    }
+
+    #[test]
+    fn plain_mode_does_not_require_tls() {
+        let cfg: NatsConfig =
+            serde_json::from_value(serde_json::json!({"url": "nats://localhost:4222"})).unwrap();
+        let opts = build_connect_options(&cfg).unwrap();
+        assert!(
+            format!("{opts:?}").contains("\"tls_required\": false"),
+            "got: {opts:?}"
+        );
+    }
+
+    #[test]
+    fn config_debug_redacts_url_credentials() {
+        let cfg: NatsConfig = serde_json::from_value(serde_json::json!({
+            "url": "nats://user:topsecret@broker:4222"
+        }))
+        .unwrap();
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("topsecret"), "got: {dbg}");
+        assert!(dbg.contains("***@broker:4222"), "got: {dbg}");
     }
 
     #[tokio::test]

@@ -13,16 +13,24 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// Buckets idle for longer than this are removed by the sweep, which keeps
 /// the map bounded by the distinct keys seen in the last day.
 const MAX_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
+/// 内存桶数量上限：达到后用最久未使用逐出，防止海量 key 无限占用内存。
+const MAX_ENTRIES: usize = 100_000;
 
 type KeyFn<B> = Arc<dyn Fn(&http::Request<B>) -> String + Send + Sync>;
 
 #[async_trait]
 pub trait RateLimitStore: Send + Sync {
-    async fn check(&self, key: &str, max: u32, window_secs: u64) -> Result<(), String>;
+    async fn check(&self, key: &str, max: u32, window: Duration) -> Result<(), String>;
+}
+
+struct Bucket {
+    count: u32,
+    window_start: Instant,
+    last_seen: Instant,
 }
 
 struct MemoryStoreInner {
-    buckets: HashMap<String, (u32, Instant)>,
+    buckets: HashMap<String, Bucket>,
     last_sweep: Instant,
 }
 
@@ -49,29 +57,45 @@ impl Default for MemoryStore {
 
 #[async_trait]
 impl RateLimitStore for MemoryStore {
-    async fn check(&self, key: &str, max: u32, window_secs: u64) -> Result<(), String> {
+    async fn check(&self, key: &str, max: u32, window: Duration) -> Result<(), String> {
+        if max == 0 {
+            return Err("rate limit exceeded".into());
+        }
         let mut inner = self.inner.lock().await;
+        let now = Instant::now();
         // Lazy expiry cleanup: periodically drop buckets that have been idle
         // longer than MAX_IDLE so the map cannot grow without bound.
         if inner.last_sweep.elapsed() >= SWEEP_INTERVAL {
-            let cutoff = Instant::now() - MAX_IDLE;
+            let cutoff = now.checked_sub(MAX_IDLE);
             inner
                 .buckets
-                .retain(|_, (_, last_touched)| *last_touched > cutoff);
-            inner.last_sweep = Instant::now();
+                .retain(|_, b| cutoff.is_none_or(|c| b.last_seen > c));
+            inner.last_sweep = now;
         }
-        let entry = inner
-            .buckets
-            .entry(key.to_string())
-            .or_insert((0, Instant::now()));
-        if entry.1.elapsed() > Duration::from_secs(window_secs) {
-            *entry = (1, Instant::now());
-            return Ok(());
+        if !inner.buckets.contains_key(key) && inner.buckets.len() >= MAX_ENTRIES {
+            // 容量满且要建新桶：逐出最久未使用的桶（O(n) 仅在此路径发生）。
+            if let Some(oldest) = inner
+                .buckets
+                .iter()
+                .min_by_key(|(_, b)| b.last_seen)
+                .map(|(k, _)| k.clone())
+            {
+                inner.buckets.remove(&oldest);
+            }
         }
-        // 与 Redis 实现（ratelimit_redis.rs）一致：先计数（INCR），
-        // 再用 count > max 判断，即每个窗口最多放行 max 次请求。
-        entry.0 += 1;
-        if entry.0 > max {
+        let entry = inner.buckets.entry(key.to_string()).or_insert(Bucket {
+            count: 0,
+            window_start: now,
+            last_seen: now,
+        });
+        // 与 Redis 实现一致：真实 Duration 比较（支持亚秒窗口），先计数再 > max。
+        if entry.window_start.elapsed() >= window {
+            entry.count = 0;
+            entry.window_start = now;
+        }
+        entry.count = entry.count.saturating_add(1);
+        entry.last_seen = now;
+        if entry.count > max {
             return Err("rate limit exceeded".into());
         }
         Ok(())
@@ -107,8 +131,8 @@ impl axum::response::IntoResponse for RateLimitError {
 /// `trust_proxy` 为 false（默认）时不信任任何代理头——直连客户端可伪造
 /// `X-Forwarded-For` 绕过限流，默认忽略；仅在明确配置
 /// [`RateLimitLayer::trust_proxy_headers`] 后（服务确实位于可信代理之后）
-/// 才回退解析 `X-Forwarded-For` 首跳、`X-Real-IP`。均缺失时用共享
-/// `"global"` 桶。
+/// 才回退解析 `X-Forwarded-For` 的最后一跳（最右侧，由可信代理追加，
+/// 最左侧可被客户端伪造）、`X-Real-IP`。均缺失时用共享 `"global"` 桶。
 fn default_key_fn<B>(req: &http::Request<B>, trust_proxy: bool) -> String {
     if let Some(axum::extract::ConnectInfo(addr)) = req
         .extensions()
@@ -117,16 +141,23 @@ fn default_key_fn<B>(req: &http::Request<B>, trust_proxy: bool) -> String {
         return addr.ip().to_string();
     }
     if trust_proxy {
-        for name in ["x-forwarded-for", "x-real-ip"] {
-            if let Some(hop) = req
-                .headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.split(',').next().map(str::trim))
-                .filter(|hop| !hop.is_empty())
-            {
-                return hop.to_string();
-            }
+        if let Some(hop) = req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit(',').next().map(str::trim))
+            .filter(|hop| !hop.is_empty())
+        {
+            return hop.to_string();
+        }
+        if let Some(hop) = req
+            .headers()
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|hop| !hop.is_empty())
+        {
+            return hop.to_string();
         }
     }
     "global".into()
@@ -153,7 +184,7 @@ impl RateLimiter {
 
     async fn allow(&self, key: &str) -> bool {
         self.store
-            .check(key, self.max_requests, self.window.as_secs())
+            .check(key, self.max_requests, self.window)
             .await
             .is_ok()
     }
@@ -161,19 +192,28 @@ impl RateLimiter {
 
 /// A rate-limiting tower layer.
 ///
-/// The type parameter `B` is the request body type the key extraction
-/// function inspects. `new` produces `RateLimitLayer<()>`; call
-/// [`with_key_fn`](Self::with_key_fn) with the body type of your service
-/// (e.g. `axum::body::Body`) to extract keys from the full request.
-#[derive(Clone)]
-pub struct RateLimitLayer<B = ()> {
+/// 默认请求体类型是 `axum::body::Body`，可直接挂到 axum Router；
+/// 需要从其他请求体类型提取 key 时用 [`with_key_fn`](Self::with_key_fn)。
+pub struct RateLimitLayer<B = axum::body::Body> {
     limiter: Arc<RateLimiter>,
     max_requests: u32,
     window: Duration,
     key_fn: KeyFn<B>,
 }
 
-impl RateLimitLayer<()> {
+// 手写 Clone：derive 会加 B: Clone，而 axum::body::Body 不是 Clone。
+impl<B> Clone for RateLimitLayer<B> {
+    fn clone(&self) -> Self {
+        Self {
+            limiter: Arc::clone(&self.limiter),
+            max_requests: self.max_requests,
+            window: self.window,
+            key_fn: Arc::clone(&self.key_fn),
+        }
+    }
+}
+
+impl RateLimitLayer<axum::body::Body> {
     pub fn new(max_requests: u32, window: Duration) -> Self {
         Self {
             limiter: Arc::new(RateLimiter::new(max_requests, window)),
@@ -221,193 +261,96 @@ impl<B> RateLimitLayer<B> {
     }
 }
 
-impl<S, B> Layer<S> for RateLimitLayer<B>
-where
-    S: Service<http::Request<B>> + Send + 'static,
-    S::Future: Send + 'static,
-    S::Error: std::error::Error + Send + Sync + 'static,
-{
+impl<S, B> Layer<S> for RateLimitLayer<B> {
     type Service = RateLimitService<S, B>;
     fn layer(&self, inner: S) -> Self::Service {
         RateLimitService {
             inner,
             limiter: Arc::clone(&self.limiter),
             key_fn: Arc::clone(&self.key_fn),
+            pending_error: None,
         }
     }
 }
 
-#[derive(Clone)]
-pub struct RateLimitService<S, B = ()> {
+pub struct RateLimitService<S, B = axum::body::Body> {
     inner: S,
     limiter: Arc<RateLimiter>,
     key_fn: KeyFn<B>,
+    pending_error: Option<String>,
+}
+
+impl<S: Clone, B> Clone for RateLimitService<S, B> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            limiter: Arc::clone(&self.limiter),
+            key_fn: Arc::clone(&self.key_fn),
+            pending_error: self.pending_error.clone(),
+        }
+    }
+}
+
+fn internal_error_response() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        http::StatusCode::INTERNAL_SERVER_ERROR,
+        r#"{"error":"internal server error"}"#,
+    )
+        .into_response()
 }
 
 impl<S, B> Service<http::Request<B>> for RateLimitService<S, B>
 where
-    S: Service<http::Request<B>> + Send + 'static,
+    S: Service<http::Request<B>, Response = axum::response::Response> + Clone + Send + 'static,
     S::Future: Send + 'static,
-    S::Error: std::error::Error + Send + Sync + 'static,
+    S::Error: std::fmt::Display + Send + 'static,
     B: Send + 'static,
 {
-    type Response = S::Response;
-    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Response = axum::response::Response;
+    type Error = std::convert::Infallible;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn poll_ready(
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx).map_err(|e| Box::new(e) as _)
+        match self.inner.poll_ready(cx) {
+            std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(())),
+            std::task::Poll::Ready(Err(e)) => {
+                tracing::error!(error = %e, "rate limit inner service not ready");
+                self.pending_error = Some(e.to_string());
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
     }
 
     fn call(&mut self, req: http::Request<B>) -> Self::Future {
         let limiter = Arc::clone(&self.limiter);
         let key_fn = Arc::clone(&self.key_fn);
         let key = key_fn(&req);
-        let fut = self.inner.call(req);
+        let mut inner = self.inner.clone();
+        let pending_error = self.pending_error.take();
         Box::pin(async move {
-            if !limiter.allow(&key).await {
-                return Err(Box::new(RateLimitError("rate limit exceeded".into()))
-                    as Box<dyn std::error::Error + Send + Sync>);
+            if pending_error.is_some() {
+                return Ok(internal_error_response());
             }
-            fut.await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            // 先限流再调用内层：被拒绝的请求绝不触达下游。
+            if !limiter.allow(&key).await {
+                use axum::response::IntoResponse;
+                return Ok(RateLimitError("rate limit exceeded".into()).into_response());
+            }
+            match inner.call(req).await {
+                Ok(resp) => Ok(resp),
+                Err(e) => {
+                    tracing::error!(error = %e, "rate limit inner service error");
+                    Ok(internal_error_response())
+                }
+            }
         })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn rate_limiter_allows_within_limit() {
-        let rl = RateLimiter::new(5, Duration::from_secs(1));
-        for _ in 0..5 {
-            assert!(rl.allow("test").await);
-        }
-    }
-
-    #[tokio::test]
-    async fn rate_limiter_blocks_over_limit() {
-        let rl = RateLimiter::new(2, Duration::from_secs(60));
-        assert!(rl.allow("test").await);
-        assert!(rl.allow("test").await);
-        assert!(!rl.allow("test").await);
-    }
-
-    #[tokio::test]
-    async fn rate_limiter_separate_keys() {
-        let rl = RateLimiter::new(1, Duration::from_secs(60));
-        assert!(rl.allow("a").await);
-        assert!(rl.allow("b").await);
-    }
-
-    #[tokio::test]
-    async fn rate_limiter_zero_max_blocks_everything() {
-        let rl = RateLimiter::new(0, Duration::from_secs(60));
-        assert!(!rl.allow("test").await);
-    }
-
-    #[tokio::test]
-    async fn memory_store_window_expiry_resets_bucket() {
-        let store = MemoryStore::new();
-        assert!(store.check("k", 1, 1).await.is_ok());
-        assert!(store.check("k", 1, 1).await.is_err(), "within window");
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert!(
-            store.check("k", 1, 1).await.is_ok(),
-            "window elapsed, bucket resets"
-        );
-    }
-
-    #[tokio::test]
-    async fn memory_store_sweep_bounds_map_size() {
-        let store = MemoryStore::new();
-        for i in 0..100 {
-            store.check(&format!("key-{i}"), 10, 60).await.unwrap();
-        }
-        assert_eq!(store.inner.lock().await.buckets.len(), 100);
-    }
-
-    #[test]
-    fn rate_limit_error_maps_to_429() {
-        use axum::response::IntoResponse;
-        let resp = RateLimitError("rate limit exceeded".into()).into_response();
-        assert_eq!(resp.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
-    }
-
-    #[test]
-    fn layer_constructs() {
-        let _layer = RateLimitLayer::new(10, Duration::from_secs(1));
-    }
-
-    #[test]
-    fn layer_with_custom_key() {
-        let _layer = RateLimitLayer::new(5, Duration::from_secs(1))
-            .with_key_fn(|_req: &http::Request<()>| "custom-key".into());
-    }
-
-    #[test]
-    fn default_key_fn_ignores_forwarded_for_by_default() {
-        // 默认不信任代理头：伪造的 X-Forwarded-For 不得改变限流键
-        let req = http::Request::builder()
-            .header("x-forwarded-for", "1.2.3.4, 5.6.7.8")
-            .body(())
-            .unwrap();
-        assert_eq!(default_key_fn(&req, false), "global");
-    }
-
-    #[test]
-    fn default_key_fn_uses_forwarded_for_when_trusted() {
-        let req = http::Request::builder()
-            .header("x-forwarded-for", "1.2.3.4, 5.6.7.8")
-            .body(())
-            .unwrap();
-        assert_eq!(default_key_fn(&req, true), "1.2.3.4");
-    }
-
-    #[test]
-    fn default_key_fn_uses_real_ip_fallback_when_trusted() {
-        let req = http::Request::builder()
-            .header("x-real-ip", "9.9.9.9")
-            .body(())
-            .unwrap();
-        assert_eq!(default_key_fn(&req, true), "9.9.9.9");
-    }
-
-    #[test]
-    fn default_key_fn_global_without_ip_headers() {
-        let req = http::Request::builder().body(()).unwrap();
-        assert_eq!(default_key_fn(&req, true), "global");
-    }
-
-    #[test]
-    fn default_key_fn_prefers_connect_info_over_spoofed_header() {
-        let mut req = http::Request::builder()
-            .header("x-forwarded-for", "6.6.6.6")
-            .body(())
-            .unwrap();
-        req.extensions_mut()
-            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
-                [1, 2, 3, 4],
-                5555,
-            ))));
-        assert_eq!(default_key_fn(&req, true), "1.2.3.4");
-        assert_eq!(default_key_fn(&req, false), "1.2.3.4");
-    }
-
-    #[test]
-    fn trust_proxy_headers_flag_flows_into_layer_key_fn() {
-        let layer = RateLimitLayer::new(5, Duration::from_secs(1));
-        let req = http::Request::builder()
-            .header("x-forwarded-for", "1.2.3.4")
-            .body(())
-            .unwrap();
-        assert_eq!((layer.key_fn)(&req), "global");
-        let layer = layer.trust_proxy_headers(true);
-        assert_eq!((layer.key_fn)(&req), "1.2.3.4");
-    }
-}
+mod tests;

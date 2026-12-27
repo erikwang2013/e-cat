@@ -51,6 +51,7 @@ impl<S> Layer<S> for ApiKeyLayer {
         ApiKeyService {
             inner,
             config: Arc::new(self.clone()),
+            pending_error: None,
         }
     }
 }
@@ -59,21 +60,30 @@ impl<S> Layer<S> for ApiKeyLayer {
 pub struct ApiKeyService<S> {
     inner: S,
     config: Arc<ApiKeyLayer>,
+    pending_error: Option<String>,
 }
 
 impl<S, B> Service<Request<B>> for ApiKeyService<S>
 where
     S: Service<Request<B>, Response = Response<axum::body::Body>> + Clone + Send + 'static,
     S::Future: Send + 'static,
-    S::Error: std::error::Error + Send + Sync + 'static,
+    S::Error: std::fmt::Display + Send + 'static,
     B: Send + 'static,
 {
     type Response = Response<axum::body::Body>;
-    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Error = std::convert::Infallible;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx).map_err(|e| Box::new(e) as _)
+        match self.inner.poll_ready(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(e)) => {
+                tracing::error!(error = %e, "api key auth inner service not ready");
+                self.pending_error = Some(e.to_string());
+                Poll::Ready(Ok(()))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn call(&mut self, req: Request<B>) -> Self::Future {
@@ -99,13 +109,29 @@ where
 
         let claims = key.and_then(|k| self.config.keys.get(&k).cloned());
         let mut inner = self.inner.clone();
+        let pending_error = self.pending_error.take();
 
         Box::pin(async move {
+            if pending_error.is_some() {
+                return Ok(error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    r#"{"error":"internal server error"}"#,
+                ));
+            }
             match claims {
                 Some(c) => {
                     let mut req = req;
                     req.extensions_mut().insert(c);
-                    inner.call(req).await.map_err(|e| Box::new(e) as _)
+                    match inner.call(req).await {
+                        Ok(resp) => Ok(resp),
+                        Err(e) => {
+                            tracing::error!(error = %e, "api key auth inner service error");
+                            Ok(error_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                r#"{"error":"internal server error"}"#,
+                            ))
+                        }
+                    }
                 }
                 None => Ok(error_response(
                     StatusCode::UNAUTHORIZED,

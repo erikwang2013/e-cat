@@ -5,7 +5,7 @@ use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
 use ecat_data::Shutdown;
-use time::Duration;
+use time::{Duration, OffsetDateTime};
 use tracing::warn;
 
 use super::{OutboxRecord, OutboxStore};
@@ -44,8 +44,19 @@ pub struct RelayReport {
 #[async_trait]
 trait OutboxOps: Send + Sync {
     async fn claim(&self, limit: u32, lease: Duration) -> Result<Vec<OutboxRecord>, ShardError>;
-    async fn mark_done(&self, id: &str) -> Result<(), ShardError>;
-    async fn mark_failed(&self, id: &str, retry_after: Duration) -> Result<(), ShardError>;
+    async fn mark_done(
+        &self,
+        id: &str,
+        attempts: u32,
+        claimed_at: OffsetDateTime,
+    ) -> Result<bool, ShardError>;
+    async fn mark_failed(
+        &self,
+        id: &str,
+        attempts: u32,
+        claimed_at: OffsetDateTime,
+        retry_after: Duration,
+    ) -> Result<bool, ShardError>;
 }
 
 #[async_trait]
@@ -54,12 +65,23 @@ impl OutboxOps for OutboxStore {
         OutboxStore::claim(self, limit, lease).await
     }
 
-    async fn mark_done(&self, id: &str) -> Result<(), ShardError> {
-        OutboxStore::mark_done(self, id).await
+    async fn mark_done(
+        &self,
+        id: &str,
+        attempts: u32,
+        claimed_at: OffsetDateTime,
+    ) -> Result<bool, ShardError> {
+        OutboxStore::mark_done(self, id, attempts, claimed_at).await
     }
 
-    async fn mark_failed(&self, id: &str, retry_after: Duration) -> Result<(), ShardError> {
-        OutboxStore::mark_failed(self, id, retry_after).await
+    async fn mark_failed(
+        &self,
+        id: &str,
+        attempts: u32,
+        claimed_at: OffsetDateTime,
+        retry_after: Duration,
+    ) -> Result<bool, ShardError> {
+        OutboxStore::mark_failed(self, id, attempts, claimed_at, retry_after).await
     }
 }
 
@@ -122,10 +144,21 @@ impl OutboxRelay {
         };
         // 首版串行投递；handler 失败只影响这一条，不中断本轮。
         for record in &records {
+            let claimed_at = record.claimed_at.ok_or_else(|| {
+                ShardError::Config(format!(
+                    "claimed outbox record `{}` has no claim token",
+                    record.id
+                ))
+            })?;
             match self.handler.handle(record).await {
                 Ok(()) => {
-                    self.store.mark_done(&record.id).await?;
-                    report.done += 1;
+                    if self
+                        .store
+                        .mark_done(&record.id, record.attempts, claimed_at)
+                        .await?
+                    {
+                        report.done += 1;
+                    }
                 }
                 Err(error) => {
                     let retry_after = backoff(record.attempts);
@@ -135,8 +168,13 @@ impl OutboxRelay {
                         error = %error,
                         "outbox handler failed"
                     );
-                    self.store.mark_failed(&record.id, retry_after).await?;
-                    report.failed += 1;
+                    if self
+                        .store
+                        .mark_failed(&record.id, record.attempts, claimed_at, retry_after)
+                        .await?
+                    {
+                        report.failed += 1;
+                    }
                 }
             }
         }

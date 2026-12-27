@@ -7,15 +7,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - run: cargo check --workspace
-      - run: cargo test --workspace
+      - run: cargo check --workspace --locked
+      - run: cargo test --workspace --locked
       # 默认 feature 全关也必须能编译：feature 门控不得把核心 API 编坏。
-      - run: cargo check --workspace --no-default-features
+      - run: cargo check --workspace --no-default-features --locked
       # 兼容性最低门：只引用公开签名、不执行 I/O；破坏性改动在此红灯。
       # （cargo semver-checks 需要 7.1.1 baseline tag，有 tag 后再加。）
-      - run: cargo test -p ecat-data --test public_api_smoke
+      - run: cargo test -p ecat-data --test public_api_smoke --locked
       - run: cargo fmt --check
-      - run: cargo clippy -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
   audit:
     runs-on: ubuntu-latest
     steps:
@@ -83,7 +83,7 @@ jobs:
       # #4244（sqlx 0.8.6 caching_sha2_password fast-auth 路径异常）的细粒度
       # 复现需真机 instrument；现有 live 用例是单连接池，fast-auth 路径未被覆盖。
       - name: Build test binaries
-        run: cargo test -p ecat-data-sqlx --lib --no-run
+        run: cargo test -p ecat-data-sqlx --lib --no-run --locked
       - name: Enable general log
         run: docker exec mysql mysql -uroot -proot -e "SET GLOBAL general_log=ON"
       - name: Run MySQL live test
@@ -98,7 +98,7 @@ jobs:
           # 吞掉 cargo 的真实错误；必须先存 rc、打全文，再显式断言。
           set +e
           out=$(/usr/bin/time -f 'mysql connect+query wall: %e s' \
-            cargo test -p ecat-data-sqlx --lib mysql_unsigned_columns_decode_and_unsupported_type_errors 2>&1)
+            cargo test -p ecat-data-sqlx --lib --locked mysql_unsigned_columns_decode_and_unsupported_type_errors 2>&1)
           rc=$?
           set -e
           echo "$out"
@@ -123,7 +123,7 @@ jobs:
       - name: Assert version gate picks SHOW REPLICA STATUS
         run: |
           set +e
-          out=$(cargo test -p ecat-data-sqlx --lib mysql_replica_status_sql 2>&1)
+          out=$(cargo test -p ecat-data-sqlx --lib --locked mysql_replica_status_sql 2>&1)
           rc=$?
           set -e
           echo "$out"

@@ -55,42 +55,49 @@ impl VersionedRouter {
     }
 
     fn build_header_router(self) -> axum::Router {
-        use axum::extract::State;
+        use tower::ServiceExt;
 
         #[derive(Clone)]
         struct VersionState {
-            names: Arc<Vec<String>>,
+            versions: Arc<HashMap<String, axum::Router>>,
+            default_version: Option<String>,
         }
 
-        let version_names: Arc<Vec<String>> = Arc::new(self.versions.keys().cloned().collect());
-
-        let mut router = axum::Router::new();
-        for (_ver, vr) in self.versions {
-            router = router.merge(vr);
-        }
-
+        // 每个版本的路由独立保存，按 Accept version 分发；不能 merge 进同一个
+        // Router（重叠路由会在启动时 panic，且无法区分版本）。
         let state = VersionState {
-            names: Arc::clone(&version_names),
+            versions: Arc::new(self.versions),
+            default_version: self.default_version,
         };
-        router = router.layer(axum::middleware::from_fn_with_state(
-            state,
-            |State(s): State<VersionState>,
-             req: axum::http::Request<axum::body::Body>,
-             next: axum::middleware::Next| async move {
-                if let Some(ver) = extract_version(req.headers())
-                    && !s.names.contains(&ver)
-                {
-                    // 直接构造响应，避免 builder+unwrap（http::Error 无意义的生产 panic 面）
-                    let mut resp =
-                        axum::http::Response::new(axum::body::Body::from("unknown version"));
-                    *resp.status_mut() = axum::http::StatusCode::NOT_FOUND;
-                    return resp;
+
+        let dispatch = move |req: axum::http::Request<axum::body::Body>| {
+            let state = state.clone();
+            async move {
+                let version =
+                    extract_version(req.headers()).or_else(|| state.default_version.clone());
+                let Some(version) = version else {
+                    return not_found("missing version");
+                };
+                let Some(router) = state.versions.get(&version) else {
+                    return not_found("unknown version");
+                };
+                match router.clone().oneshot(req).await {
+                    Ok(resp) => resp,
+                    Err(never) => match never {},
                 }
-                next.run(req).await
-            },
-        ));
-        router
+            }
+        };
+        // 根路由与 fallback 共用分发闭包：仅设 fallback 会让 has_routes() 为 false。
+        axum::Router::new()
+            .route("/", axum::routing::any(dispatch.clone()))
+            .fallback(dispatch)
     }
+}
+
+fn not_found(body: &'static str) -> axum::response::Response {
+    let mut resp = axum::http::Response::new(axum::body::Body::from(body));
+    *resp.status_mut() = axum::http::StatusCode::NOT_FOUND;
+    resp
 }
 
 pub fn extract_version(headers: &HeaderMap) -> Option<String> {
@@ -236,6 +243,69 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("Accept", "version=".parse().unwrap());
         assert_eq!(extract_version(&headers), Some("".into()));
+    }
+
+    #[tokio::test]
+    async fn header_strategy_dispatches_overlapping_routes_and_default() {
+        use tower::ServiceExt;
+
+        async fn v1() -> &'static str {
+            "v1"
+        }
+        async fn v2() -> &'static str {
+            "v2"
+        }
+        let router = VersionedRouter::new(VersionStrategy::Header)
+            .add_version("v1", axum::Router::new().route("/users", get(v1)))
+            .add_version("v2", axum::Router::new().route("/users", get(v2)))
+            .default_version("v1")
+            .build();
+
+        let req = |accept: Option<&str>| {
+            let mut b = axum::http::Request::builder().uri("/users");
+            if let Some(a) = accept {
+                b = b.header("Accept", a);
+            }
+            b.body(axum::body::Body::empty()).unwrap()
+        };
+
+        let resp = router
+            .clone()
+            .oneshot(req(Some("application/json; version=\"v2\"")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"v2");
+
+        // 无 Accept 版本头 → 使用 default_version
+        let resp = router.clone().oneshot(req(None)).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"v1");
+    }
+
+    #[tokio::test]
+    async fn header_strategy_missing_version_without_default_is_404() {
+        use tower::ServiceExt;
+
+        let router = VersionedRouter::new(VersionStrategy::Header)
+            .add_version("v1", axum::Router::new().route("/users", get(health)))
+            .build();
+        let resp = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/users")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
     }
 
     #[test]

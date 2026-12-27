@@ -323,3 +323,57 @@ fn timeout_error_renders_message() {
 fn pool_size_default_is_none() {
     assert_eq!(RawOnlyClient.pool_size(), None);
 }
+
+struct FailingCommitInner;
+
+#[async_trait]
+impl TransactionInner for FailingCommitInner {
+    async fn execute(&mut self, _sql: &str) -> Result<u64, RdbmsError> {
+        Ok(0)
+    }
+    async fn query(&mut self, _sql: &str) -> Result<Vec<Row>, RdbmsError> {
+        Ok(vec![])
+    }
+    async fn execute_with(
+        &mut self,
+        _sql: &str,
+        _p: &[serde_json::Value],
+    ) -> Result<u64, RdbmsError> {
+        Ok(0)
+    }
+    async fn query_with(
+        &mut self,
+        _sql: &str,
+        _p: &[serde_json::Value],
+    ) -> Result<Vec<Row>, RdbmsError> {
+        Ok(vec![])
+    }
+    fn dialect(&self) -> Dialect {
+        Dialect::Sqlite
+    }
+    async fn commit(&mut self) -> Result<(), RdbmsError> {
+        Err(RdbmsError::Connection("commit failed".into()))
+    }
+    async fn rollback(&mut self) -> Result<(), RdbmsError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn failed_commit_reports_error_and_does_not_warn_as_leak() {
+    let warns = Arc::new(AtomicUsize::new(0));
+    let tx = Transaction::with_inner(Box::new(FailingCommitInner));
+    with_warn_counter(Arc::clone(&warns), || {
+        let err = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(tx.commit())
+            .unwrap_err();
+        assert!(matches!(err, RdbmsError::Connection(_)), "got: {err:?}");
+    });
+    assert_eq!(
+        warns.load(Ordering::SeqCst),
+        0,
+        "提交失败后 Drop 不得再告警"
+    );
+}

@@ -5,7 +5,7 @@ use ecat_mq::{MessageQueue, MessageStream, MqError};
 use futures_util::StreamExt;
 use rdkafka::Message;
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{Consumer, StreamConsumer};
+use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -16,14 +16,15 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct KafkaConfig {
     pub brokers: String,
     #[serde(default)]
     pub group_id: Option<String>,
-    /// true 时开启 librdkafka 自动提交（每 5s），进程重启从最近提交点继续
-    /// 消费（at-least-once）；false（默认）时 offset 不落盘，重启从最新
-    /// 开始消费，停机期间的消息被静默跳过。
+    /// true：每条消息在 handler 处理完成后由本客户端手动提交 offset
+    /// （at-least-once；底层 librdkafka `enable.auto.commit` 恒为 false，
+    /// 避免预取未处理的消息被提前提交）。false（默认）：不提交 offset，
+    /// offset 不落盘，重启后从 latest 开始，停机期间消息会跳过。
     #[serde(default)]
     pub auto_commit: bool,
     /// librdkafka 原生 TLS/SASL：设为 `ssl` 或 `sasl_ssl` 开启 TLS，
@@ -39,6 +40,20 @@ pub struct KafkaConfig {
     pub sasl_username: Option<String>,
     #[serde(default)]
     pub sasl_password: Option<String>,
+}
+
+impl std::fmt::Debug for KafkaConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KafkaConfig")
+            .field("brokers", &self.brokers)
+            .field("group_id", &self.group_id)
+            .field("auto_commit", &self.auto_commit)
+            .field("security_protocol", &self.security_protocol)
+            .field("sasl_mechanism", &self.sasl_mechanism)
+            .field("sasl_username", &self.sasl_username)
+            .field("sasl_password", &self.sasl_password.as_ref().map(|_| "***"))
+            .finish()
+    }
 }
 
 pub struct KafkaMq {
@@ -94,18 +109,19 @@ impl MessageQueue for KafkaMq {
         consumer
             .subscribe(&[topic])
             .map_err(|e| MqError::Other(format!("kafka subscribe: {e}")))?;
+        let consumer = Arc::new(consumer);
 
-        let (tx, rx) = mpsc::channel::<Bytes>(1024);
-        // 入队/已消费计数：stream 被 drop 时量化未交付消息数（auto_commit
-        // 下这些消息的 offset 仍会被 5s 自动提交，造成静默丢失）。
+        let (tx, rx) = mpsc::channel::<(Bytes, Delivered)>(1024);
+        // 入队/已消费计数：stream 被 drop 时量化未交付消息数。
         let queued = Arc::new(AtomicU64::new(0));
         let consumed = Arc::new(AtomicU64::new(0));
         let queued_ref = Arc::clone(&queued);
         let consumed_ref = Arc::clone(&consumed);
+        let consumer_task = Arc::clone(&consumer);
         tokio::spawn(async move {
             // StreamConsumer 由 tokio 驱动：消息到达立即唤醒，空闲时挂起，
             // 无固定 poll/sleep 延迟，也不阻塞 tokio worker 线程。
-            let mut stream = consumer.stream();
+            let mut stream = consumer_task.stream();
             while let Some(msg) = stream.next().await {
                 let msg = match msg {
                     Ok(m) => m,
@@ -115,36 +131,99 @@ impl MessageQueue for KafkaMq {
                         continue;
                     }
                 };
-                if let Some(payload) = msg.payload()
-                    && tx.send(Bytes::copy_from_slice(payload)).await.is_err()
-                {
-                    // rx 已 drop：通道内未消费消息与本消息一并丢失
-                    let lost = queued_ref.load(Ordering::Relaxed)
-                        - consumed_ref.load(Ordering::Relaxed)
-                        + 1;
-                    tracing::warn!(
-                        lost,
-                        "kafka consumer dropped: receiver closed, undelivered messages lost"
-                    );
-                    break;
+                if let Some(payload) = msg.payload() {
+                    let delivered = Delivered {
+                        topic: msg.topic().to_string(),
+                        partition: msg.partition(),
+                        offset: msg.offset(),
+                    };
+                    if tx
+                        .send((Bytes::copy_from_slice(payload), delivered))
+                        .await
+                        .is_err()
+                    {
+                        // rx 已 drop：通道内未消费消息与本消息一并丢失
+                        let lost = queued_ref.load(Ordering::Relaxed)
+                            - consumed_ref.load(Ordering::Relaxed)
+                            + 1;
+                        tracing::warn!(
+                            lost,
+                            "kafka consumer dropped: receiver closed, undelivered messages lost"
+                        );
+                        break;
+                    }
                 }
                 queued.fetch_add(1, Ordering::Relaxed);
             }
         });
-        Ok(Box::new(KafkaStream { rx, consumed }))
+        Ok(Box::new(KafkaStream {
+            rx,
+            consumer,
+            auto_commit: self.config.auto_commit,
+            pending: None,
+            consumed,
+        }))
     }
 }
 
+/// Offset metadata of a message handed to the handler.
+struct Delivered {
+    topic: String,
+    partition: i32,
+    offset: i64,
+}
+
+/// Kafka commits the *next* offset to fetch, i.e. `offset + 1`.
+fn offset_commit_list(
+    d: &Delivered,
+) -> Result<rdkafka::TopicPartitionList, rdkafka::error::KafkaError> {
+    let mut tpl = rdkafka::TopicPartitionList::new();
+    tpl.add_partition_offset(&d.topic, d.partition, rdkafka::Offset::Offset(d.offset + 1))?;
+    Ok(tpl)
+}
+
 struct KafkaStream {
-    rx: mpsc::Receiver<Bytes>,
+    rx: mpsc::Receiver<(Bytes, Delivered)>,
+    consumer: Arc<StreamConsumer>,
+    auto_commit: bool,
+    pending: Option<Delivered>,
     consumed: Arc<AtomicU64>,
+}
+
+impl KafkaStream {
+    fn commit(&self, d: &Delivered) {
+        let tpl = match offset_commit_list(d) {
+            Ok(tpl) => tpl,
+            Err(e) => {
+                tracing::warn!(error = %e, "kafka offset commit list build failed");
+                return;
+            }
+        };
+        if let Err(e) = self.consumer.commit(&tpl, CommitMode::Async) {
+            tracing::warn!(
+                error = %e,
+                topic = %d.topic,
+                partition = d.partition,
+                offset = d.offset,
+                "kafka offset commit failed"
+            );
+        }
+    }
 }
 
 impl MessageStream for KafkaStream {
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, MqError>>> {
+        // 再次 poll 意味着上一消息已被 handler 处理成功：此时才提交其 offset。
+        // Drop 不提交 pending：无法区分 handler 成功还是失败，宁可重投（at-least-once）。
+        if let Some(prev) = self.pending.take()
+            && self.auto_commit
+        {
+            self.commit(&prev);
+        }
         match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(data)) => {
+            Poll::Ready(Some((data, delivered))) => {
                 self.consumed.fetch_add(1, Ordering::Relaxed);
+                self.pending = Some(delivered);
                 Poll::Ready(Some(Ok(data)))
             }
             Poll::Ready(None) => Poll::Ready(None),
@@ -177,14 +256,12 @@ fn build_consumer_config(cfg: &KafkaConfig, topic: &str) -> ClientConfig {
     let mut config = ClientConfig::new();
     config
         .set("bootstrap.servers", &cfg.brokers)
-        // offset 语义：默认 enable.auto.commit=false + reset=latest，offset
-        // 不落盘，进程重启后从最新开始消费，停机期间消息被静默跳过；
-        // auto_commit=true 时 librdkafka 每 5s 自动提交（at-least-once，
-        // 重启从最近提交点继续）。
-        .set(
-            "enable.auto.commit",
-            if cfg.auto_commit { "true" } else { "false" },
-        )
+        // librdkafka 自动提交会在消息刚预取、handler 还没处理时就提交 offset，
+        // 崩溃/重启会丢消息。恒关自动提交与自动 store：
+        // auto_commit=true 时由 KafkaStream 在 handler 处理完成后手动提交
+        // （at-least-once）；false（默认）时不提交。
+        .set("enable.auto.commit", "false")
+        .set("enable.auto.offset.store", "false")
         .set("auto.offset.reset", "latest");
     config.set(
         "group.id",
@@ -216,227 +293,4 @@ fn log_poll_error(e: &rdkafka::error::KafkaError) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn config_deserializes() {
-        let cfg: KafkaConfig = serde_json::from_value(serde_json::json!({
-            "brokers": "localhost:9092",
-            "group_id": "my-group",
-            "security_protocol": "sasl_ssl",
-            "sasl_mechanism": "SCRAM-SHA-256",
-            "sasl_username": "u",
-            "sasl_password": "p",
-        }))
-        .unwrap();
-        assert_eq!(cfg.group_id.as_deref(), Some("my-group"));
-        assert_eq!(cfg.security_protocol.as_deref(), Some("sasl_ssl"));
-        assert_eq!(cfg.sasl_mechanism.as_deref(), Some("SCRAM-SHA-256"));
-    }
-
-    #[test]
-    fn group_id_without_configured_group_is_random_and_unique() {
-        let a = consumer_group_id(None, "user.created");
-        let b = consumer_group_id(None, "user.created");
-        assert_ne!(a, b);
-        assert!(a.starts_with("ecat-mq-"), "got: {a}");
-        // 不同 topic 同样各得独立消费组
-        assert_ne!(consumer_group_id(None, "order.paid"), a);
-    }
-
-    #[test]
-    fn group_id_derives_configured_group_per_topic() {
-        let a = consumer_group_id(Some("my-group"), "user.created");
-        assert!(a.starts_with("my-group-"), "got: {a}");
-        // 派生后缀为 8 位 hex topic hash（确定性，跨实例一致）
-        let suffix = a.strip_prefix("my-group-").unwrap();
-        assert_eq!(suffix.len(), 8);
-        assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
-        // 同一 (group, topic) 幂等 → 多实例/多订阅共享消费组负载均衡
-        assert_eq!(a, consumer_group_id(Some("my-group"), "user.created"));
-        // 不同 topic 必须隔离，避免同组 roundrobin 把消息分给错误订阅者
-        assert_ne!(a, consumer_group_id(Some("my-group"), "order.paid"));
-    }
-
-    #[test]
-    fn group_id_derivation_disambiguates_dashes() {
-        // 旧格式 {group}-{topic} 下这两组输入碰撞（拼接均为 "my-group-1-a"）；
-        // hash 后缀消歧。
-        let a = consumer_group_id(Some("my-group-1"), "a");
-        let b = consumer_group_id(Some("my-group"), "1-a");
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn topic_hash_is_stable_hex() {
-        assert_eq!(topic_hash("user.created"), topic_hash("user.created"));
-        assert_eq!(topic_hash("user.created").len(), 8);
-        assert!(
-            topic_hash("user.created")
-                .chars()
-                .all(|c| c.is_ascii_hexdigit())
-        );
-        assert_ne!(topic_hash("user.created"), topic_hash("order.paid"));
-    }
-
-    #[test]
-    fn poll_error_is_logged_at_warn() {
-        use tracing::subscriber::with_default;
-        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        with_default(
-            CaptureSubscriber {
-                events: events.clone(),
-            },
-            || {
-                log_poll_error(&rdkafka::error::KafkaError::ClientCreation("boom".into()));
-            },
-        );
-        let events = events.lock().unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].0, tracing::Level::WARN);
-        assert!(
-            events[0].1.contains("kafka consumer poll error"),
-            "got: {}",
-            events[0].1
-        );
-    }
-
-    #[tokio::test]
-    async fn producer_constructs() {
-        let _mq = KafkaMq::connect("localhost:9092").await.unwrap();
-    }
-
-    #[test]
-    fn auto_commit_false_defaults_to_manual_offset_control() {
-        let cfg = build_consumer_config(&test_config(), "t");
-        assert_eq!(cfg.get("enable.auto.commit"), Some("false"));
-        assert_eq!(cfg.get("auto.offset.reset"), Some("latest"));
-        assert!(cfg.get("group.id").unwrap().starts_with("g-"));
-    }
-
-    #[test]
-    fn auto_commit_true_enables_automatic_commit() {
-        let mut cfg = test_config();
-        cfg.auto_commit = true;
-        let c = build_consumer_config(&cfg, "t");
-        assert_eq!(c.get("enable.auto.commit"), Some("true"));
-    }
-
-    #[test]
-    fn security_settings_applied_to_producer_and_consumer() {
-        let cfg = KafkaConfig {
-            brokers: "h:9092".into(),
-            group_id: None,
-            auto_commit: false,
-            security_protocol: Some("sasl_ssl".into()),
-            sasl_mechanism: Some("PLAIN".into()),
-            sasl_username: Some("u".into()),
-            sasl_password: Some("p".into()),
-        };
-        let c = build_consumer_config(&cfg, "t");
-        assert_eq!(c.get("security.protocol"), Some("sasl_ssl"));
-        assert_eq!(c.get("sasl.mechanism"), Some("PLAIN"));
-        assert_eq!(c.get("sasl.username"), Some("u"));
-        assert_eq!(c.get("sasl.password"), Some("p"));
-    }
-
-    #[test]
-    fn security_defaults_to_plaintext() {
-        let c = build_consumer_config(&test_config(), "t");
-        assert_eq!(c.get("security.protocol"), None);
-        assert_eq!(c.get("sasl.mechanism"), None);
-    }
-
-    #[tokio::test]
-    async fn stream_consumer_constructs_with_derived_group() {
-        // 锁定订阅路径构造：无配置 group_id 时也能创建 StreamConsumer（
-        // rdkafka create() 只校验配置不连 broker），避免回归到 INVALID_ARG。
-        let consumer: StreamConsumer = build_consumer_config(&test_config(), "test.topic")
-            .create()
-            .unwrap();
-        consumer.subscribe(&["test.topic"]).unwrap();
-    }
-
-    #[test]
-    fn config_defaults_when_fields_missing() {
-        let cfg: KafkaConfig =
-            serde_json::from_value(serde_json::json!({"brokers": "h:9092"})).unwrap();
-        assert_eq!(cfg.brokers, "h:9092");
-        assert!(!cfg.auto_commit, "auto_commit must default to false");
-        assert!(cfg.group_id.is_none());
-        assert!(cfg.security_protocol.is_none());
-        assert!(cfg.sasl_mechanism.is_none());
-        assert!(cfg.sasl_username.is_none());
-        assert!(cfg.sasl_password.is_none());
-    }
-
-    #[test]
-    fn security_fields_apply_independently() {
-        // 只配 SASL 用户名/机制、不配 protocol：字段仍须各自落到配置上
-        let cfg = KafkaConfig {
-            brokers: "h:9092".into(),
-            group_id: None,
-            auto_commit: false,
-            security_protocol: None,
-            sasl_mechanism: Some("PLAIN".into()),
-            sasl_username: Some("u".into()),
-            sasl_password: None,
-        };
-        let c = build_consumer_config(&cfg, "t");
-        assert_eq!(c.get("security.protocol"), None);
-        assert_eq!(c.get("sasl.mechanism"), Some("PLAIN"));
-        assert_eq!(c.get("sasl.username"), Some("u"));
-        assert_eq!(c.get("sasl.password"), None);
-    }
-
-    fn test_config() -> KafkaConfig {
-        KafkaConfig {
-            brokers: "localhost:9092".into(),
-            group_id: Some("g".into()),
-            auto_commit: false,
-            security_protocol: None,
-            sasl_mechanism: None,
-            sasl_username: None,
-            sasl_password: None,
-        }
-    }
-
-    struct CaptureSubscriber {
-        events: std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>,
-    }
-
-    impl tracing::Subscriber for CaptureSubscriber {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            let mut visitor = CaptureVisitor::default();
-            event.record(&mut visitor);
-            self.events
-                .lock()
-                .unwrap()
-                .push((*event.metadata().level(), visitor.message));
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
-    #[derive(Default)]
-    struct CaptureVisitor {
-        message: String,
-    }
-
-    impl tracing::field::Visit for CaptureVisitor {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.message = format!("{value:?}");
-            }
-        }
-    }
-}
+mod tests;

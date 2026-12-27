@@ -489,12 +489,17 @@ impl DistributedLock for RedisLock {
             end
         "#;
         self.with_timeout("release", async move {
-            let (): () = redis::Script::new(script)
+            let deleted: i64 = redis::Script::new(script)
                 .key(key)
                 .arg(token)
                 .invoke_async(&mut *conn)
                 .await
                 .map_err(|e| LockError::Other(format!("redis release: {e}")))?;
+            if deleted == 0 {
+                return Err(LockError::Other(
+                    "release: token mismatch or lock not held".into(),
+                ));
+            }
             Ok(())
         })
         .await

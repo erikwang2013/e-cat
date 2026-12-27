@@ -18,7 +18,9 @@ mod tests;
 pub use relay::{OutboxHandler, OutboxRelay, RelayReport};
 
 const TABLE: &str = "ecat_outbox";
-const COLS: &str = "id, aggregate, payload, status, attempts, next_attempt_at";
+const COLS: &str = "id, aggregate, payload, status, attempts, next_attempt_at, claimed_at";
+/// 默认最大投递尝试次数；达到后记录转为 `Dead`（死信），不再被领取也不计入积压。
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 10;
 
 /// 固定宽度的 UTC 时间戳：SQL 里按字符串比较先后，宽度必须恒定。
 const TS_FORMAT: &[time::format_description::FormatItem<'static>] =
@@ -28,8 +30,8 @@ const B64: base64::engine::general_purpose::GeneralPurpose =
     base64::engine::general_purpose::STANDARD;
 
 /// 陈旧 `Processing` 回收后的退避。handler 崩溃/被杀时没机会调用 `mark_failed`，
-/// 没有 `retry_after` 可传，故由存储层固定退避；`attempts` 仍每次回收都累加，
-/// 毒消息会逐步逼近 relay 的重试上限，而不是以 `attempts = 0` 无限 crash-loop。
+/// 没有 `retry_after` 可传，故由存储层固定退避；`attempts` 每次回收都累加，
+/// 达到 `max_attempts` 后转为 `Dead`，而不是以 `attempts = 0` 无限 crash-loop。
 const STALE_BACKOFF: Duration = Duration::seconds(30);
 
 impl From<RdbmsError> for ShardError {
@@ -45,6 +47,8 @@ pub enum OutboxStatus {
     Processing,
     Done,
     Failed,
+    /// 死信：达到最大尝试次数，不再被领取，也不计入积压。
+    Dead,
 }
 
 impl OutboxStatus {
@@ -54,6 +58,7 @@ impl OutboxStatus {
             Self::Processing => "processing",
             Self::Done => "done",
             Self::Failed => "failed",
+            Self::Dead => "dead",
         }
     }
 
@@ -63,6 +68,7 @@ impl OutboxStatus {
             "processing" => Ok(Self::Processing),
             "done" => Ok(Self::Done),
             "failed" => Ok(Self::Failed),
+            "dead" => Ok(Self::Dead),
             other => Err(ShardError::Database(format!(
                 "unknown outbox status `{other}`"
             ))),
@@ -79,16 +85,29 @@ pub struct OutboxRecord {
     pub status: OutboxStatus,
     pub attempts: u32,
     pub next_attempt_at: OffsetDateTime,
+    /// 领取租约的写入时间；`mark_done`/`mark_failed` 必须带上它和 `attempts`
+    /// 作为 claim token，租约过期被回收重投后的迟到回报会因不匹配被忽略。
+    pub claimed_at: Option<OffsetDateTime>,
 }
 
 /// 租约式 outbox 存储。
 pub struct OutboxStore {
     db: Arc<dyn RdbmsClient>,
+    max_attempts: u32,
 }
 
 impl OutboxStore {
     pub fn new(db: Arc<dyn RdbmsClient>) -> Self {
-        Self { db }
+        Self {
+            db,
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+        }
+    }
+
+    /// 设置最大尝试次数（至少为 1）；达到后记录进入 `Dead` 死信状态。
+    pub fn with_max_attempts(mut self, max_attempts: u32) -> Self {
+        self.max_attempts = max_attempts.max(1);
+        self
     }
 
     pub async fn ensure_schema(&self) -> Result<(), ShardError> {
@@ -136,14 +155,28 @@ impl OutboxStore {
     ///
     /// 只接受 `Pending`：`Processing` 行的 `claimed_at` 为 NULL，回收条件
     /// `claimed_at < cutoff` 对它永不成立，会永远卡在领取之外却计入积压。
+    ///
+    /// 使用自身连接执行；需要与业务写同事务时用 [`OutboxStore::append_with`]。
     pub async fn append(&self, r: &OutboxRecord) -> Result<(), ShardError> {
+        self.append_with(self.db.as_ref(), r).await
+    }
+
+    /// 在调用方提供的执行器/事务上插入 outbox 记录，使业务写与事件入队原子提交。
+    pub async fn append_with<E: SqlExecutor + ?Sized>(
+        &self,
+        executor: &E,
+        r: &OutboxRecord,
+    ) -> Result<(), ShardError> {
         if r.status != OutboxStatus::Pending {
             return Err(ShardError::Config(format!(
                 "outbox append requires Pending status, got `{}`",
                 r.status.as_str()
             )));
         }
-        let dialect = self.dialect()?;
+        let dialect = match executor.dialect() {
+            Dialect::Mssql => return Err(ShardError::UnsupportedDialect),
+            dialect => dialect,
+        };
         // payload 列是 BLOB/BYTEA：PG/MySQL 用各自的解码函数把 base64 参数落成字节。
         // SQLite 的 BLOB 亲和性不转换文本，存的是 base64 文本；读回时 `Row` 对真实
         // BLOB 也返回 base64，两条路径在 `from_row` 里统一解码。
@@ -169,7 +202,7 @@ impl OutboxStore {
             Value::Number(i64::from(r.attempts).into()),
             Value::String(fmt_ts(r.next_attempt_at)?),
         ];
-        self.db.execute_with(&sql, &params).await?;
+        executor.execute_with(&sql, &params).await?;
         Ok(())
     }
 
@@ -201,14 +234,17 @@ impl OutboxStore {
             .checked_add(STALE_BACKOFF)
             .ok_or_else(|| ShardError::Config("outbox stale backoff out of range".into()))?;
         let reclaim = format!(
-            "UPDATE {TABLE} SET status = 'pending', claimed_at = NULL, attempts = attempts + 1, \
-             next_attempt_at = {} WHERE status = 'processing' AND claimed_at < {}",
+            "UPDATE {TABLE} SET status = CASE WHEN attempts + 1 >= {} THEN 'dead' ELSE 'pending' END, \
+             claimed_at = NULL, attempts = attempts + 1, next_attempt_at = {} \
+             WHERE status = 'processing' AND claimed_at < {}",
             placeholder(dialect, 1),
             placeholder(dialect, 2),
+            placeholder(dialect, 3),
         );
         tx.execute_with(
             &reclaim,
             &[
+                Value::Number(i64::from(self.max_attempts).into()),
                 Value::String(fmt_ts(stale_next)?),
                 Value::String(fmt_ts(cutoff)?),
             ],
@@ -267,55 +303,90 @@ impl OutboxStore {
             .into_iter()
             .map(|record| OutboxRecord {
                 status: OutboxStatus::Processing,
+                claimed_at: Some(now),
                 ..record
             })
             .collect())
     }
 
-    /// 标记完成。只从 `Processing` 迁移：迟到的 `mark_done`（租约已过期、行已被
-    /// 回收重投）是 no-op，不能把重投中的行翻成 `Done` 丢掉；重复调用同样幂等。
-    pub async fn mark_done(&self, id: &str) -> Result<(), ShardError> {
+    /// 标记完成。只从 `Processing` 迁移，且必须匹配领取时的 claim token
+    /// （`attempts` + `claimed_at`）：迟到的 `mark_done`（租约已过期、行已被回收
+    /// 重投）不会覆盖新持有者，返回 `Ok(false)`；实际更新返回 `Ok(true)`。
+    pub async fn mark_done(
+        &self,
+        id: &str,
+        attempts: u32,
+        claimed_at: OffsetDateTime,
+    ) -> Result<bool, ShardError> {
         let dialect = self.dialect()?;
         let sql = format!(
-            "UPDATE {TABLE} SET status = 'done' WHERE id = {} AND status = 'processing'",
+            "UPDATE {TABLE} SET status = 'done', claimed_at = NULL \
+             WHERE id = {} AND status = 'processing' AND attempts = {} AND claimed_at = {}",
             placeholder(dialect, 1),
+            placeholder(dialect, 2),
+            placeholder(dialect, 3),
         );
-        self.db
-            .execute_with(&sql, &[Value::String(id.into())])
+        let affected = self
+            .db
+            .execute_with(
+                &sql,
+                &[
+                    Value::String(id.into()),
+                    Value::Number(i64::from(attempts).into()),
+                    Value::String(fmt_ts(claimed_at)?),
+                ],
+            )
             .await?;
-        Ok(())
+        Ok(affected == 1)
     }
 
-    /// 记录一次失败：`attempts + 1`，`next_attempt_at = now + retry_after`。
-    /// 只从 `Processing` 迁移——迟到的 `mark_failed`（如租约已过期、行已被回收或
-    /// 已完成）是 no-op，不能把 `Done` 翻回 `Failed` 重新入队。
-    pub async fn mark_failed(&self, id: &str, retry_after: Duration) -> Result<(), ShardError> {
+    /// 记录一次失败：`attempts + 1`，`next_attempt_at = now + retry_after`；
+    /// 达到 `max_attempts` 时转为 `Dead`。
+    /// 只从 `Processing` 且 claim token 匹配时迁移——迟到或重复的 `mark_failed`
+    /// 是 no-op，返回 `Ok(false)`。
+    pub async fn mark_failed(
+        &self,
+        id: &str,
+        attempts: u32,
+        claimed_at: OffsetDateTime,
+        retry_after: Duration,
+    ) -> Result<bool, ShardError> {
         let dialect = self.dialect()?;
         let next = OffsetDateTime::now_utc()
             .checked_add(retry_after)
             .ok_or_else(|| ShardError::Config("outbox retry_after out of range".into()))?;
         let sql = format!(
-            "UPDATE {TABLE} SET status = 'failed', attempts = attempts + 1, \
-             next_attempt_at = {}, claimed_at = NULL \
-             WHERE id = {} AND status = 'processing'",
+            "UPDATE {TABLE} SET status = CASE WHEN attempts + 1 >= {} THEN 'dead' ELSE 'failed' END, \
+             attempts = attempts + 1, next_attempt_at = {}, claimed_at = NULL \
+             WHERE id = {} AND status = 'processing' AND attempts = {} AND claimed_at = {}",
             placeholder(dialect, 1),
             placeholder(dialect, 2),
+            placeholder(dialect, 3),
+            placeholder(dialect, 4),
+            placeholder(dialect, 5),
         );
-        self.db
+        let affected = self
+            .db
             .execute_with(
                 &sql,
-                &[Value::String(fmt_ts(next)?), Value::String(id.into())],
+                &[
+                    Value::Number(i64::from(self.max_attempts).into()),
+                    Value::String(fmt_ts(next)?),
+                    Value::String(id.into()),
+                    Value::Number(i64::from(attempts).into()),
+                    Value::String(fmt_ts(claimed_at)?),
+                ],
             )
             .await?;
-        Ok(())
+        Ok(affected == 1)
     }
 
-    /// 未完成条数（积压）：`Pending`/`Processing`/`Failed` 都算，供健康检查用。
+    /// 未完成条数（积压）：`Pending`/`Processing`/`Failed` 都算，`Done`/`Dead` 不计。
     pub async fn pending_count(&self) -> Result<u64, ShardError> {
         let rows = self
             .db
             .query(&format!(
-                "SELECT COUNT(*) AS n FROM {TABLE} WHERE status <> 'done'"
+                "SELECT COUNT(*) AS n FROM {TABLE} WHERE status NOT IN ('done', 'dead')"
             ))
             .await?;
         rows.first()
@@ -326,6 +397,11 @@ impl OutboxStore {
     }
 
     fn from_row(row: &Row) -> Result<OutboxRecord, ShardError> {
+        let claimed_at = match row.get("claimed_at") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(parse_ts(text)?),
+            Some(_) => return Err(bad_column("claimed_at")),
+        };
         Ok(OutboxRecord {
             id: text(row, "id")?.to_owned(),
             aggregate: text(row, "aggregate")?.to_owned(),
@@ -336,6 +412,7 @@ impl OutboxStore {
             attempts: u32::try_from(int(row, "attempts")?)
                 .map_err(|_| ShardError::Database("outbox attempts out of range".into()))?,
             next_attempt_at: parse_ts(text(row, "next_attempt_at")?)?,
+            claimed_at,
         })
     }
 

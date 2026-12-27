@@ -41,9 +41,16 @@ impl<'a> Placeholders<'a> {
     }
 
     /// 取下一个占位符并**推进编号**。
+    #[cfg(test)]
     pub(crate) fn take(&mut self) -> String {
         self.next += 1;
         self.spec.placeholder(self.next)
+    }
+
+    /// 带列类型的下一个占位符（PostgreSQL/MySQL 需要按类型包转换）。
+    pub(crate) fn take_typed(&mut self, ty: Option<crate::entity::ColType>) -> String {
+        self.next += 1;
+        self.spec.placeholder_typed(self.next, ty)
     }
 
     /// 已发出的个数。与 `params.len()` 对账用（见 `build_select` 末尾的哨兵）。
@@ -81,7 +88,8 @@ pub(crate) fn render_where(
     for f in filters {
         match f {
             Expr::Cmp { column, op, value } => {
-                let p = ph.take();
+                let ty = meta.column(column).map(|c| c.ty);
+                let p = ph.take_typed(ty);
                 conds.push(format!("{} {} {p}", spec.quote(column), op.as_sql()));
                 params.push(value.clone());
             }
@@ -99,10 +107,11 @@ pub(crate) fn render_where(
                         "1 = 0".into()
                     });
                 } else {
+                    let ty = meta.column(column).map(|c| c.ty);
                     let list = values
                         .iter()
                         .map(|v| {
-                            let p = ph.take();
+                            let p = ph.take_typed(ty);
                             params.push(v.clone());
                             p
                         })

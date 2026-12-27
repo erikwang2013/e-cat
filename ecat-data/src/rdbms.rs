@@ -106,18 +106,25 @@ impl Transaction {
 
     pub async fn commit(mut self) -> Result<(), RdbmsError> {
         if let Some(inner) = self.inner.get_mut().as_mut() {
-            inner.commit().await?;
+            if let Err(e) = inner.commit().await {
+                // 底层事务已在失败时被取出/作废；标记为已结束，
+                // 避免 Drop 再按「未提交泄漏」告警并计一次泄漏。
+                self.rolled_back = true;
+                return Err(e);
+            }
         }
         self.committed = true;
         Ok(())
     }
 
     pub async fn rollback(mut self) -> Result<(), RdbmsError> {
+        // 先置位：rollback 失败时底层连接通常也已作废，Drop 再按「未提交泄漏」
+        // 告警只会误导（底层已无法回滚，告警也救不回来）。
+        self.rolled_back = true;
         if let Some(inner) = self.inner.get_mut().as_mut() {
             inner.rollback().await?;
         }
         self.committed = false;
-        self.rolled_back = true;
         Ok(())
     }
 }
@@ -264,6 +271,14 @@ pub trait SqlExecutor: Send + Sync {
         Err(RdbmsError::Database(
             "this backend cannot run two statements atomically on one connection".into(),
         ))
+    }
+    /// 开一个事务供批量写/迁移使用。
+    ///
+    /// `Ok(None)` 表示该执行器不提供新事务（默认实现；`Transaction` 本身也在
+    /// 调用方事务里，直接在当前执行器上跑即可）。`Err` 是真正的连接/开事务错误，
+    /// 调用方不得吞掉它再退回直连。
+    async fn begin_transaction(&self) -> Result<Option<Transaction>, RdbmsError> {
+        Ok(None)
     }
     /// 本执行器背后的数据库方言。
     fn dialect(&self) -> Dialect;

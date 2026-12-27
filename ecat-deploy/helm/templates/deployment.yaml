@@ -8,7 +8,9 @@ metadata:
   labels:
     app: {{ .Chart.Name }}
 spec:
+  {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
+  {{- end }}
   selector:
     matchLabels:
       app: {{ .Chart.Name }}
@@ -17,10 +19,18 @@ spec:
       labels:
         app: {{ .Chart.Name }}
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
       containers:
         - name: {{ .Chart.Name }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           ports:
             - name: http
               containerPort: {{ .Values.service.httpPort }}
@@ -33,13 +43,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: {{ .Values.nodeId.fieldRef.fieldPath }}
-            {{- if .Values.existingSecret }}
             - name: ECAT_DB_DSN
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.existingSecret }}
+                  name: {{ required "existingSecret is required" .Values.existingSecret }}
                   key: mysql-dsn
-            {{- end }}
             {{- if eq .Values.deploymentMode "distributed" }}
             - name: ECAT_CACHE_MODE
               value: redis

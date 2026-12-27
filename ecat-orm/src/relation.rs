@@ -203,11 +203,17 @@ where
             .map(|i| spec.placeholder(i))
             .collect::<Vec<_>>()
             .join(", ");
-        let sql = format!(
+        let mut sql = format!(
             "SELECT * FROM {} WHERE {} IN ({placeholders})",
             spec.quote(meta.target_table),
             spec.quote(target_col)
         );
+        if let Some(sd) = meta.target_soft_delete {
+            sql.push_str(&format!(" AND {} IS NULL", spec.quote(sd)));
+        }
+        if is_single_valued(meta.kind) {
+            sql.push_str(&format!(" ORDER BY {}", spec.quote(meta.target_pk)));
+        }
         let rows = db.query_with(&sql, slice).await.map_err(OrmError::Rdbms)?;
 
         let mut pairs = Vec::with_capacity(rows.len());

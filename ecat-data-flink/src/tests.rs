@@ -5,7 +5,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde_json::json;
 use std::sync::Mutex as StdMutex;
@@ -56,6 +56,12 @@ struct Mock {
     /// 第 `barrier_skip` 次之后的 statement 提交都在这里等齐。
     barrier: StdMutex<Option<Arc<tokio::sync::Barrier>>>,
     barrier_skip: AtomicUsize,
+    /// 接下来这么多次状态轮询返回 404。
+    status_404_remaining: AtomicUsize,
+    /// 覆盖结果页的 `nextResultUri`（测试跨源拒绝）。
+    next_result_override: StdMutex<Option<String>>,
+    /// session 清理 DELETE 次数。
+    closes: AtomicUsize,
 }
 
 async fn open_session(
@@ -103,8 +109,13 @@ async fn statements(State(mock): State<Arc<Mock>>, Path(session): Path<String>) 
     Json(json!({"operationHandle": format!("op{n}")})).into_response()
 }
 
-async fn operation_status(State(mock): State<Arc<Mock>>) -> Json<serde_json::Value> {
+async fn operation_status(State(mock): State<Arc<Mock>>) -> Response {
     mock.status_polls.fetch_add(1, Ordering::SeqCst);
+    let remaining = mock.status_404_remaining.load(Ordering::SeqCst);
+    if remaining > 0 {
+        mock.status_404_remaining.fetch_sub(1, Ordering::SeqCst);
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
     let status = if mock.always_running.load(Ordering::SeqCst) {
         "RUNNING".to_string()
     } else {
@@ -119,7 +130,12 @@ async fn operation_status(State(mock): State<Arc<Mock>>) -> Json<serde_json::Val
     if status == "ERROR" {
         body["error"] = json!("boom");
     }
-    Json(body)
+    Json(body).into_response()
+}
+
+async fn close_session(State(mock): State<Arc<Mock>>, Path(_session): Path<String>) -> Response {
+    mock.closes.fetch_add(1, Ordering::SeqCst);
+    axum::http::StatusCode::NO_CONTENT.into_response()
 }
 
 async fn operation_result(
@@ -149,12 +165,16 @@ async fn operation_result(
             token + 1
         ));
     }
+    if let Some(next) = mock.next_result_override.lock().unwrap().clone() {
+        body["nextResultUri"] = json!(next);
+    }
     Json(body)
 }
 
 async fn spawn(mock: Arc<Mock>) -> String {
     let app = Router::new()
         .route("/v1/sessions", post(open_session))
+        .route("/v1/sessions/{session}", delete(close_session))
         .route("/v1/sessions/{session}/statements", post(statements))
         .route(
             "/v1/sessions/{session}/operations/{operation}/status",
@@ -341,6 +361,63 @@ async fn expired_session_is_rebuilt_only_once() {
         2,
         "只允许重建一次，不能无限重试"
     );
+}
+
+#[tokio::test]
+async fn cross_origin_next_result_uri_is_rejected_before_sending_auth() {
+    let attacker_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&attacker_hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let attacker = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(move || {
+        let hits = Arc::clone(&hits);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            "stolen"
+        }
+    });
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mock = Arc::new(Mock::default());
+    *mock.next_result_override.lock().unwrap() = Some(format!("{attacker}/steal"));
+    let url = spawn(Arc::clone(&mock)).await;
+    let client = FlinkClient::with_auth(&url, "admin", "secret");
+    let err = client.query("select 1").await.unwrap_err();
+    assert!(err.to_string().contains("origin"), "got: {err}");
+    assert_eq!(attacker_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        mock.closes.load(Ordering::SeqCst),
+        1,
+        "失败后应 best-effort 关闭 session"
+    );
+}
+
+#[tokio::test]
+async fn execute_does_not_replay_after_submit_on_404() {
+    let mock = Arc::new(Mock::default());
+    mock.status_404_remaining.store(10, Ordering::SeqCst);
+    let url = spawn(Arc::clone(&mock)).await;
+    let err = client(&url)
+        .execute("insert into t values (1)")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("session not found"), "got: {err}");
+    assert_eq!(mock.statements.load(Ordering::SeqCst), 1, "DML 不得重放");
+    assert_eq!(mock.sessions.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.closes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn query_retries_once_after_submit_on_404() {
+    let mock = Arc::new(Mock::default());
+    mock.status_404_remaining.store(1, Ordering::SeqCst);
+    let url = spawn(Arc::clone(&mock)).await;
+    client(&url).query("select 1").await.unwrap();
+    assert_eq!(mock.statements.load(Ordering::SeqCst), 2);
+    assert_eq!(mock.sessions.load(Ordering::SeqCst), 2);
+    assert_eq!(mock.closes.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

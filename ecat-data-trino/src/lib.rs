@@ -94,6 +94,27 @@ fn query_timeout(secs: Option<u64>) -> Option<Duration> {
     }
 }
 
+/// 解析 `nextUri` 并要求它与 `base_url` 同源（scheme/host/port）。
+///
+/// `fetch` 会带上 Basic 认证，跟随跨源 `nextUri` 等于把凭据发给服务器指定的
+/// 任意主机；相对地址按 `base_url` 解析。
+fn resolve_same_origin(base_url: &str, next: &str) -> Result<reqwest::Url, RdbmsError> {
+    let base = reqwest::Url::parse(base_url)
+        .map_err(|e| RdbmsError::Database(format!("trino: invalid base_url: {e}")))?;
+    let resolved = base
+        .join(next)
+        .map_err(|e| RdbmsError::Database(format!("trino: invalid nextUri: {e}")))?;
+    if resolved.scheme() != base.scheme()
+        || resolved.host_str() != base.host_str()
+        || resolved.port_or_known_default() != base.port_or_known_default()
+    {
+        return Err(RdbmsError::Database(
+            "trino: nextUri origin differs from base_url".into(),
+        ));
+    }
+    Ok(resolved)
+}
+
 /// `error` 对象存在即失败；消息取 `message`，缺该字段时退回整个对象文本。
 fn error_message(body: &serde_json::Value) -> Option<String> {
     let err = body.get("error").filter(|e| !e.is_null())?;
@@ -297,7 +318,8 @@ impl TrinoClient {
                 let Some(next) = body.get("nextUri").and_then(|n| n.as_str()) else {
                     return Ok((processed, rows));
                 };
-                body = self.fetch(self.client.get(next)).await?;
+                let next_url = resolve_same_origin(&self.base_url, next)?;
+                body = self.fetch(self.client.get(next_url)).await?;
             }
         })
         .await

@@ -22,6 +22,7 @@ fn record(id: &str, attempts: u32) -> OutboxRecord {
         status: OutboxStatus::Processing,
         attempts,
         next_attempt_at: OffsetDateTime::now_utc(),
+        claimed_at: Some(OffsetDateTime::now_utc()),
     }
 }
 
@@ -61,17 +62,28 @@ impl OutboxOps for FakeStore {
         Ok(queue.drain(..n).collect())
     }
 
-    async fn mark_done(&self, id: &str) -> Result<(), ShardError> {
+    async fn mark_done(
+        &self,
+        id: &str,
+        _attempts: u32,
+        _claimed_at: OffsetDateTime,
+    ) -> Result<bool, ShardError> {
         self.done.lock().unwrap().push(id.to_owned());
-        Ok(())
+        Ok(true)
     }
 
-    async fn mark_failed(&self, id: &str, retry_after: Duration) -> Result<(), ShardError> {
+    async fn mark_failed(
+        &self,
+        id: &str,
+        _attempts: u32,
+        _claimed_at: OffsetDateTime,
+        retry_after: Duration,
+    ) -> Result<bool, ShardError> {
         self.failed
             .lock()
             .unwrap()
             .push((id.to_owned(), retry_after));
-        Ok(())
+        Ok(true)
     }
 }
 

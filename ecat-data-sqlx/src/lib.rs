@@ -1,4 +1,5 @@
 // Copyright (c) 2026 erik <erik@erik.xyz> — https://erik.xyz
+mod bind;
 mod cell;
 mod config;
 #[cfg(feature = "health")]
@@ -12,6 +13,8 @@ mod rdbms;
 mod routing;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod url_tests;
 // **不**随 feature 门控：feature 关闭时 `timed` 是直通函数（见模块文档），
 // 这样每个调用点不必各写一次 `#[cfg]`。
 mod tracing;
@@ -20,7 +23,7 @@ mod transaction;
 use async_trait::async_trait;
 use cell::{mysql_rows_to_result, pg_rows_to_result, sqlite_rows_to_result};
 use ecat_data::{
-    BackendKind, Dialect, RdbmsClient, RdbmsError, Row, SqlExecutor, run_with_timeout,
+    BackendKind, Dialect, RdbmsClient, RdbmsError, Row, SqlExecutor, Transaction, run_with_timeout,
 };
 use std::time::Duration;
 
@@ -32,25 +35,34 @@ pub use metrics::register_pool_metrics;
 pub use pool::{Pool, PoolGuard};
 pub use routing::{SqlxRoutingConfig, build_routing};
 
+/// RFC 3986 unreserved（`A-Z a-z 0-9 - . _ ~`）之外逐字节编码。
 fn percent_encode(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            ':' | '/' | '@' | '#' | '?' | '&' | '=' | '%' | '+' | ' ' => {
-                format!("%{:02X}", c as u8)
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
             }
-            _ => c.to_string(),
-        })
-        .collect()
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
-/// 把账号密码嵌入 URL（已有 `@` 时原样返回）。
+/// 把账号密码嵌入 URL 的 authority（userinfo）；只检查 authority 是否已有 `@`，
+/// query/path 里的 `@` 不影响注入。
 fn with_auth_in_url(url: &str, username: &str, password: &str) -> String {
-    if url.contains('@') {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    if authority.contains('@') {
         return url.to_string();
     }
     let encoded_user = percent_encode(username);
     let encoded_pass = percent_encode(password);
-    url.replacen("://", &format!("://{encoded_user}:{encoded_pass}@"), 1)
+    format!("{scheme}://{encoded_user}:{encoded_pass}@{authority}{tail}")
 }
 
 /// sqlx 错误 → [`RdbmsError::Database`]。三路分派后每个方法都有三个分支，
@@ -293,66 +305,15 @@ impl SqlExecutor for SqlxClient {
         self.timed(sql, async {
             let affected = match &self.pool {
                 Pool::Pg(p) => {
-                    let mut q = sqlx::query(sql);
-                    for param in params {
-                        q = match param {
-                            serde_json::Value::String(s) => q.bind(s.as_str()),
-                            serde_json::Value::Number(n) => {
-                                if let Some(i) = n.as_i64() {
-                                    q.bind(i)
-                                } else if let Some(f) = n.as_f64() {
-                                    q.bind(f)
-                                } else {
-                                    q.bind(n.to_string())
-                                }
-                            }
-                            serde_json::Value::Bool(b) => q.bind(*b),
-                            serde_json::Value::Null => q.bind(None::<String>),
-                            _ => q.bind(param.to_string()),
-                        };
-                    }
+                    let q = bind::bind_pg(sqlx::query(sql), params)?;
                     q.execute(p).await.map(|r| r.rows_affected())
                 }
                 Pool::My(p) => {
-                    let mut q = sqlx::query(sql);
-                    for param in params {
-                        q = match param {
-                            serde_json::Value::String(s) => q.bind(s.as_str()),
-                            serde_json::Value::Number(n) => {
-                                if let Some(i) = n.as_i64() {
-                                    q.bind(i)
-                                } else if let Some(f) = n.as_f64() {
-                                    q.bind(f)
-                                } else {
-                                    q.bind(n.to_string())
-                                }
-                            }
-                            serde_json::Value::Bool(b) => q.bind(*b),
-                            serde_json::Value::Null => q.bind(None::<String>),
-                            _ => q.bind(param.to_string()),
-                        };
-                    }
+                    let q = bind::bind_mysql(sqlx::query(sql), params)?;
                     q.execute(p).await.map(|r| r.rows_affected())
                 }
                 Pool::Sq(p) => {
-                    let mut q = sqlx::query(sql);
-                    for param in params {
-                        q = match param {
-                            serde_json::Value::String(s) => q.bind(s.as_str()),
-                            serde_json::Value::Number(n) => {
-                                if let Some(i) = n.as_i64() {
-                                    q.bind(i)
-                                } else if let Some(f) = n.as_f64() {
-                                    q.bind(f)
-                                } else {
-                                    q.bind(n.to_string())
-                                }
-                            }
-                            serde_json::Value::Bool(b) => q.bind(*b),
-                            serde_json::Value::Null => q.bind(None::<String>),
-                            _ => q.bind(param.to_string()),
-                        };
-                    }
+                    let q = bind::bind_sqlite(sqlx::query(sql), params)?;
                     q.execute(p).await.map(|r| r.rows_affected())
                 }
             }
@@ -370,72 +331,21 @@ impl SqlExecutor for SqlxClient {
         self.timed(sql, async {
             let rows = match &self.pool {
                 Pool::Pg(p) => {
-                    let mut q = sqlx::query(sql);
-                    for param in params {
-                        q = match param {
-                            serde_json::Value::String(s) => q.bind(s.as_str()),
-                            serde_json::Value::Number(n) => {
-                                if let Some(i) = n.as_i64() {
-                                    q.bind(i)
-                                } else if let Some(f) = n.as_f64() {
-                                    q.bind(f)
-                                } else {
-                                    q.bind(n.to_string())
-                                }
-                            }
-                            serde_json::Value::Bool(b) => q.bind(*b),
-                            serde_json::Value::Null => q.bind(None::<String>),
-                            _ => q.bind(param.to_string()),
-                        };
-                    }
+                    let q = bind::bind_pg(sqlx::query(sql), params)?;
                     q.fetch_all(p)
                         .await
                         .map_err(db_err)
                         .and_then(pg_rows_to_result)
                 }
                 Pool::My(p) => {
-                    let mut q = sqlx::query(sql);
-                    for param in params {
-                        q = match param {
-                            serde_json::Value::String(s) => q.bind(s.as_str()),
-                            serde_json::Value::Number(n) => {
-                                if let Some(i) = n.as_i64() {
-                                    q.bind(i)
-                                } else if let Some(f) = n.as_f64() {
-                                    q.bind(f)
-                                } else {
-                                    q.bind(n.to_string())
-                                }
-                            }
-                            serde_json::Value::Bool(b) => q.bind(*b),
-                            serde_json::Value::Null => q.bind(None::<String>),
-                            _ => q.bind(param.to_string()),
-                        };
-                    }
+                    let q = bind::bind_mysql(sqlx::query(sql), params)?;
                     q.fetch_all(p)
                         .await
                         .map_err(db_err)
                         .and_then(mysql_rows_to_result)
                 }
                 Pool::Sq(p) => {
-                    let mut q = sqlx::query(sql);
-                    for param in params {
-                        q = match param {
-                            serde_json::Value::String(s) => q.bind(s.as_str()),
-                            serde_json::Value::Number(n) => {
-                                if let Some(i) = n.as_i64() {
-                                    q.bind(i)
-                                } else if let Some(f) = n.as_f64() {
-                                    q.bind(f)
-                                } else {
-                                    q.bind(n.to_string())
-                                }
-                            }
-                            serde_json::Value::Bool(b) => q.bind(*b),
-                            serde_json::Value::Null => q.bind(None::<String>),
-                            _ => q.bind(param.to_string()),
-                        };
-                    }
+                    let q = bind::bind_sqlite(sqlx::query(sql), params)?;
                     q.fetch_all(p)
                         .await
                         .map_err(db_err)
@@ -468,5 +378,11 @@ impl SqlExecutor for SqlxClient {
     fn dialect(&self) -> Dialect {
         // 注意是 `self.pool.dialect()`，写成 `self.dialect()` 会无限递归。
         self.pool.dialect()
+    }
+
+    /// 把 [`RdbmsClient::transaction`] 露给泛型 `SqlExecutor` 调用方（ORM 的
+    /// 批量写/迁移需要开事务）。
+    async fn begin_transaction(&self) -> Result<Option<Transaction>, RdbmsError> {
+        RdbmsClient::transaction(self).await.map(Some)
     }
 }

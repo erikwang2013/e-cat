@@ -18,3 +18,4 @@ ecat-tls = { version = "10.0.0", path = "../ecat-tls" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+serde_json.workspace = true

@@ -26,6 +26,7 @@ type CacheEntry = (Vec<u8>, Option<Instant>);
 /// so `username`/`password` would be dead config. Any memcached SASL auth must
 /// wait for a real protocol client.
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct MemcachedConfig {
     /// TLS config — reserved for future network-based memcached implementation.
     #[serde(default)]
@@ -65,6 +66,8 @@ impl Default for MemcachedClient {
     }
 }
 
+/// Capped TTL so `Instant::checked_add` stays representable (100 years).
+const MAX_TTL: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
 /// Above this store size, `set()` starts sweeping expired entries.
 const SWEEP_THRESHOLD: usize = 1024;
 /// Max expired entries removed per `set()` call (sampled sweep).
@@ -107,7 +110,8 @@ impl Cache for MemcachedClient {
         let expires = if ttl.is_zero() {
             None
         } else {
-            Some(Instant::now() + ttl)
+            let now = Instant::now();
+            Some(now.checked_add(ttl.min(MAX_TTL)).unwrap_or(now))
         };
         store.insert(key.as_bytes().to_vec(), (value.to_vec(), expires));
         Ok(())
@@ -177,6 +181,22 @@ mod tests {
         c.set("k", b"old", Duration::from_secs(60)).await.unwrap();
         c.set("k", b"new", Duration::from_secs(60)).await.unwrap();
         assert_eq!(c.get("k").await.unwrap(), Some(b"new".to_vec()));
+    }
+
+    #[test]
+    fn config_rejects_unknown_url_field() {
+        assert!(
+            serde_json::from_str::<MemcachedConfig>(r#"{"url":"cache.prod:11211"}"#).is_err(),
+            "an unknown memcached server URL must fail loudly, not silently become in-memory"
+        );
+        assert!(serde_json::from_str::<MemcachedConfig>(r#"{"in_memory":true}"#).is_ok());
+    }
+
+    #[tokio::test]
+    async fn huge_ttl_does_not_panic_and_caps() {
+        let c = MemcachedClient::new();
+        c.set("k", b"v", Duration::MAX).await.unwrap();
+        assert_eq!(c.get("k").await.unwrap(), Some(b"v".to_vec()));
     }
 
     #[tokio::test]

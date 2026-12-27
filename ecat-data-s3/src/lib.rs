@@ -33,7 +33,7 @@ mod metrics;
 #[cfg(feature = "metrics")]
 pub use metrics::register_outbound_metrics;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct S3Config {
     pub endpoint: String,
     pub region: String,
@@ -64,8 +64,40 @@ pub struct S3Config {
     pub max_concurrency: Option<usize>,
 }
 
+/// Hide credentials embedded in a URL's userinfo for Debug output.
+fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    match rest.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://***@{host}"),
+        None => url.to_string(),
+    }
+}
+
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Config")
+            .field("endpoint", &redact_url(&self.endpoint))
+            .field("region", &self.region)
+            .field("access_key", &"***")
+            .field("secret_key", &"***")
+            .field("tls", &self.tls)
+            .field("query_timeout_secs", &self.query_timeout_secs)
+            .field("breaker", &self.breaker)
+            .field("max_concurrency", &self.max_concurrency)
+            .finish()
+    }
+}
+
 pub struct S3Client {
     client: reqwest::Client,
+    /// scheme://host[:port]（不含 path 前缀，用于拼 URL 与签名 Host）。
+    origin: String,
+    /// endpoint 自带的 path 前缀（已去掉末尾 `/`，如 "/s3" 或 ""）。
+    base_path: String,
+    /// `origin + base_path`，供诊断/测试断言。
+    #[allow(dead_code)]
     endpoint: String,
     host: String,
     region: String,
@@ -84,16 +116,44 @@ impl S3Client {
             .map_err(|e| StorageError::new(ErrorCode::Internal, "s3", format!("s3 tls: {e}")))?;
         // 无 scheme 的 endpoint 默认 https（凭据走加密链路）；显式
         // "http://" 前缀是唯一的明文 opt-out（本地 MinIO 开发）。
-        let endpoint = if cfg.endpoint.contains("://") {
+        let raw_endpoint = if cfg.endpoint.contains("://") {
             cfg.endpoint.clone()
         } else {
             format!("https://{}", cfg.endpoint)
         };
-        let host = endpoint
-            .strip_prefix("https://")
-            .or_else(|| endpoint.strip_prefix("http://"))
-            .unwrap_or(&endpoint)
-            .to_string();
+        let parsed = reqwest::Url::parse(&raw_endpoint).map_err(|e| {
+            StorageError::new(
+                ErrorCode::Internal,
+                "s3",
+                format!("s3 endpoint {:?}: {e}", cfg.endpoint),
+            )
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(StorageError::new(
+                ErrorCode::Internal,
+                "s3",
+                format!(
+                    "s3 endpoint: unsupported scheme {:?} (expected http or https)",
+                    parsed.scheme()
+                ),
+            ));
+        }
+        let host = match parsed.host_str() {
+            Some(h) => match parsed.port() {
+                Some(p) => format!("{h}:{p}"),
+                None => h.to_string(),
+            },
+            None => {
+                return Err(StorageError::new(
+                    ErrorCode::Internal,
+                    "s3",
+                    format!("s3 endpoint has no host: {:?}", cfg.endpoint),
+                ));
+            }
+        };
+        let base_path = parsed.path().trim_end_matches('/').to_string();
+        let origin = format!("{}://{}", parsed.scheme(), host);
+        let endpoint = format!("{origin}{base_path}");
         let breaker = Arc::new(Breaker::new(cfg.breaker.unwrap_or_default()));
         // 自动接线（lead 裁决 2026-10-08）：`metrics` feature 下**构造即注册**，
         // 用户代码零变化。`ecat_metrics::register_outbound_metrics` 是幂等的
@@ -103,6 +163,8 @@ impl S3Client {
         crate::register_outbound_metrics(Arc::clone(&breaker));
         Ok(Self {
             client,
+            origin,
+            base_path,
             endpoint,
             host,
             region: cfg.region,
@@ -171,6 +233,15 @@ impl S3Client {
         format!("/{bucket}/{key}")
     }
 
+    /// 把 endpoint 自带的 path 前缀拼到对象路径前，保证签名与发出的路径一致。
+    fn full_path(&self, path: &str) -> String {
+        if path.starts_with('/') {
+            format!("{}{path}", self.base_path)
+        } else {
+            format!("{}/{}", self.base_path, path)
+        }
+    }
+
     fn signed_request(
         &self,
         method: &str,
@@ -186,10 +257,11 @@ impl S3Client {
                 .format(&signing::DATE_STAMP_FMT)
                 .expect("date stamp format"),
         };
+        let signed_path = self.full_path(path);
         let auth = sign(
             method,
             &self.host,
-            path,
+            &signed_path,
             query,
             &payload_hash,
             &Credentials {
@@ -200,10 +272,11 @@ impl S3Client {
             &time,
         );
         let q = canonical_query(query);
+        let encoded_path = encode_uri_component(&signed_path, true);
         let url = if q.is_empty() {
-            format!("{}{}", self.endpoint, encode_uri_component(path, true))
+            format!("{}{}", self.origin, encoded_path)
         } else {
-            format!("{}{}?{q}", self.endpoint, encode_uri_component(path, true))
+            format!("{}{}?{q}", self.origin, encoded_path)
         };
         (url, auth, time.amz_date, payload_hash)
     }
@@ -234,9 +307,28 @@ fn query_timeout(secs: Option<u64>) -> Option<Duration> {
     }
 }
 
+fn validate_no_dot_segments(label: &str, value: &str) -> Result<(), StorageError> {
+    if value.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err(StorageError::new(
+            ErrorCode::Internal,
+            "s3",
+            format!("s3 invalid {label}: '.' or '..' path segment not allowed: {value:?}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Reject dot-segment traversal before signing/sending: URL normalization by
+/// clients or servers would otherwise make the signed path differ from the sent one.
+fn validate_bucket_key(bucket: &str, key: &str) -> Result<(), StorageError> {
+    validate_no_dot_segments("bucket", bucket)?;
+    validate_no_dot_segments("key", key)
+}
+
 #[async_trait]
 impl StorageClient for S3Client {
     async fn put(&self, bucket: &str, key: &str, data: &[u8]) -> Result<(), StorageError> {
+        validate_bucket_key(bucket, key)?;
         let path = self.object_path(bucket, key);
         let (url, auth, amz_date, payload_hash) = self.signed_request("PUT", &path, &[], data);
         self.guarded(async {
@@ -259,6 +351,7 @@ impl StorageClient for S3Client {
     }
 
     async fn get(&self, bucket: &str, key: &str) -> Result<Vec<u8>, StorageError> {
+        validate_bucket_key(bucket, key)?;
         let path = self.object_path(bucket, key);
         let (url, auth, amz_date, payload_hash) = self.signed_request("GET", &path, &[], b"");
         self.guarded(async {
@@ -286,6 +379,7 @@ impl StorageClient for S3Client {
     }
 
     async fn delete(&self, bucket: &str, key: &str) -> Result<(), StorageError> {
+        validate_bucket_key(bucket, key)?;
         let path = self.object_path(bucket, key);
         let (url, auth, amz_date, payload_hash) = self.signed_request("DELETE", &path, &[], b"");
         self.guarded(async {
@@ -313,6 +407,7 @@ impl StorageClient for S3Client {
     /// 预算必须罩住整次调用，否则一次调用会变成 N 个独立预算
     /// （`whole_call_budget_covers_every_page_in_list` 盯着这条）。
     async fn list(&self, bucket: &str, prefix: &str) -> Result<Vec<String>, StorageError> {
+        validate_no_dot_segments("bucket", bucket)?;
         let path = format!("/{bucket}");
         self.guarded(async {
             let mut keys = Vec::new();

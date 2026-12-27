@@ -1,19 +1,35 @@
 # GitLab CI — mirrors .github/workflows/ci.yml
 stages:
   - check
+  - audit
 
 check:
   stage: check
-  image: rust:latest
+  image: rust:1.88
   before_script:
     - apt-get update && apt-get install -y protobuf-compiler cmake pkg-config libssl-dev
     - rustup component add clippy rustfmt
   script:
-    - cargo check --workspace
-    - cargo test --workspace
+    - cargo check --workspace --locked
+    - cargo test --workspace --locked
+    # 默认 feature 全关也必须能编译
+    - cargo check --workspace --no-default-features --locked
+    # 兼容性最低门：只引用公开签名、不执行 I/O
+    - cargo test -p ecat-data --test public_api_smoke --locked
     - cargo fmt --check
-    - cargo clippy --workspace -- -D warnings
+    - cargo clippy --workspace --all-targets --locked -- -D warnings
   cache:
     paths:
       - target/
       - ~/.cargo/registry/
+
+# 依赖漏洞扫描，与 GitHub cargo-audit job 一致
+audit:
+  stage: audit
+  image: rust:1.88
+  script:
+    - apt-get update && apt-get install -y curl ca-certificates
+    - curl -sSL -o /tmp/cargo-audit.tgz
+      https://github.com/rustsec/cargo-audit/releases/download/cargo-audit/v0.22.2/cargo-audit-x86_64-unknown-linux-musl-v0.22.2.tgz
+    - tar -xzf /tmp/cargo-audit.tgz -C /tmp
+    - /tmp/cargo-audit-x86_64-unknown-linux-musl-v0.22.2/cargo-audit audit --deny warnings

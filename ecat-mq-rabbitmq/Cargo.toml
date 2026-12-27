@@ -16,6 +16,8 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 futures-core.workspace = true
+# ack/nack 是 async，poll_recv 里用 Handle 异步触发（ack 延迟到下一次 poll）。
+tokio = { workspace = true, features = ["rt"] }
 # 4.x + native-tls：不再走 rustls 链路，彻底移除 unmaintained 的 rustls-pemfile。
 lapin = { version = "4", default-features = false, features = ["native-tls", "tokio"] }
 

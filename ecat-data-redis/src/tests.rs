@@ -2,6 +2,8 @@
 //! 测试独立成文件：lib.rs 有 500 行硬上限（项目约定，见批次 4 的同类拆分）。
 use super::*;
 use ecat_circuit_breaker::BreakerState;
+
+mod lock_release;
 use ecat_data::timeout_counter;
 use std::sync::atomic::Ordering;
 

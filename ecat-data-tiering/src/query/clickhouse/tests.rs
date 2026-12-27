@@ -23,7 +23,7 @@ fn clickhouse_cold_query_builds_validated_sql() {
     assert_eq!(
         sql,
         "SELECT * FROM orders WHERE created_at >= '2026-01-01 00:00:00' \
-         AND created_at < '2026-02-01 00:00:00' ORDER BY id ASC LIMIT 10 OFFSET 5"
+         AND created_at <= '2026-02-01 00:00:00' ORDER BY id ASC LIMIT 10 OFFSET 5"
     );
 }
 

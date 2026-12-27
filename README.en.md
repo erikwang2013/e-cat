@@ -3,7 +3,7 @@
 
 [简体中文](README.md) | English | [日本語](docs/i18n/ja/README.md) | [한국어](docs/i18n/ko/README.md) | [Русский](docs/i18n/ru/README.md) | [Deutsch](docs/i18n/de/README.md) | [Français](docs/i18n/fr/README.md) | [Español](docs/i18n/es/README.md) | [Português](docs/i18n/pt/README.md) | [हिन्दी](docs/i18n/hi/README.md) | [العربية](docs/i18n/ar/README.md) | [বাংলা](docs/i18n/bn/README.md) | [Bahasa Indonesia](docs/i18n/id/README.md)
 
-**Ecat** is a Rust microservices framework (v10.0.0 · 75 crates) inspired by [go-kratos/kratos](https://github.com/go-kratos/kratos) v3.
+**Ecat** is a Rust microservices framework (v10.0.0 · 74 crates) inspired by [go-kratos/kratos](https://github.com/go-kratos/kratos) v3.
 
 It provides an API-first development experience, pluggable component architecture, unified HTTP/gRPC middleware abstraction, and a complete CLI toolchain. Developers familiar with Kratos can get started immediately, while also leveraging Rust's type safety, zero-cost abstractions, and exceptional performance.
 
@@ -343,7 +343,6 @@ e-cat/
 ├── ecat-protos/                # Protobuf definitions
 ├── ecat-errors/                # Error code system
 ├── ecat-metadata/              # Metadata propagation
-├── ecat-encoding/              # Serialization abstraction
 ├── ecat-logging/               # tracing integration
 ├── ecat-registry/              # Service registry & discovery
 ├── ecat-registry-consul/       # Consul registry

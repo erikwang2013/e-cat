@@ -3,8 +3,8 @@
 
 use ecat_workflow::{RunState, WorkflowError};
 use serde_json::{Map, Value};
-use time::OffsetDateTime;
 use time::macros::format_description;
+use time::{OffsetDateTime, UtcOffset};
 
 /// DS `WorkflowExecutionStatus` -> 统一状态。
 ///
@@ -74,11 +74,32 @@ pub(crate) fn form_json(value: &Value) -> String {
     }
 }
 
-/// start 接口的 `scheduleTime`（DS 用 `yyyy-MM-dd HH:mm:ss`）。
-pub(crate) fn now_schedule_time() -> String {
-    OffsetDateTime::now_utc()
+/// start 接口的 `scheduleTime`（DS 用 `yyyy-MM-dd HH:mm:ss`，按 JVM 本地时区解析）。
+///
+/// `offset_hours` 是目标时区相对 UTC 的整小时偏移；默认 0（UTC）。
+pub(crate) fn now_schedule_time(offset_hours: i32) -> String {
+    format_schedule_time(OffsetDateTime::now_utc(), offset_hours)
+}
+
+fn format_schedule_time(utc: OffsetDateTime, offset_hours: i32) -> String {
+    let offset =
+        UtcOffset::from_hms(offset_hours.clamp(-23, 23) as i8, 0, 0).unwrap_or(UtcOffset::UTC);
+    utc.to_offset(offset)
         .format(&format_description!(
             "[year]-[month]-[day] [hour]:[minute]:[second]"
         ))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedule_time_applies_timezone_offset() {
+        let epoch = OffsetDateTime::from_unix_timestamp(0).unwrap();
+        assert_eq!(format_schedule_time(epoch, 0), "1970-01-01 00:00:00");
+        assert_eq!(format_schedule_time(epoch, 8), "1970-01-01 08:00:00");
+        assert_eq!(format_schedule_time(epoch, -5), "1969-12-31 19:00:00");
+    }
 }

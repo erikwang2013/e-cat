@@ -53,7 +53,14 @@ impl DialectSpec for MssqlSpec {
 
     /// 一步式：`INSERT ... OUTPUT INSERTED.pk`。**没有** MySQL 的
     /// `LAST_INSERT_ID()` 连接作用域问题。
-    fn insert_plan(&self, table: &str, cols: &[String], pk: &str, _n_params: usize) -> InsertPlan {
+    fn insert_plan(
+        &self,
+        table: &str,
+        cols: &[String],
+        types: &[ColType],
+        pk: &str,
+        _n_params: usize,
+    ) -> InsertPlan {
         InsertPlan::Single {
             sql: format!(
                 "INSERT INTO {} ({}) OUTPUT INSERTED.{} VALUES ({})",
@@ -64,14 +71,21 @@ impl DialectSpec for MssqlSpec {
                     .join(", "),
                 self.quote(pk),
                 (1..=cols.len())
-                    .map(|i| self.placeholder(i))
+                    .map(|i| self.placeholder_typed(i, types.get(i - 1).copied()))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
         }
     }
 
-    fn upsert(&self, table: &str, cols: &[String], pk: &str, _n_params: usize) -> String {
+    fn upsert(
+        &self,
+        table: &str,
+        cols: &[String],
+        types: &[ColType],
+        pk: &str,
+        _n_params: usize,
+    ) -> String {
         let cols_sql = cols
             .iter()
             .map(|c| self.quote(c))
@@ -92,7 +106,7 @@ impl DialectSpec for MssqlSpec {
             .collect::<Vec<_>>()
             .join(", ");
         let ph = (1..=cols.len())
-            .map(|i| self.placeholder(i))
+            .map(|i| self.placeholder_typed(i, types.get(i - 1).copied()))
             .collect::<Vec<_>>()
             .join(", ");
         let pk_q = self.quote(pk);
@@ -121,9 +135,10 @@ impl DialectSpec for MssqlSpec {
         pk: &str,
         set_cols: &[String],
         where_extra: &[String],
+        types: &[ColType],
         n_rows: usize,
     ) -> String {
-        super::update_many_from_values(self, table, pk, set_cols, where_extra, n_rows)
+        super::update_many_from_values(self, table, pk, set_cols, where_extra, types, n_rows)
     }
 
     fn bool_literal(&self, b: bool) -> String {
@@ -251,7 +266,7 @@ mod tests {
     /// INSERT ... OUTPUT INSERTED.pk 是一步式，无 LAST_INSERT_ID 的连接作用域问题。
     #[test]
     fn insert_uses_output_inserted() {
-        match s().insert_plan("users", &["name".into()], "id", 1) {
+        match s().insert_plan("users", &["name".into()], &[], "id", 1) {
             InsertPlan::Single { sql } => {
                 assert!(sql.contains("OUTPUT INSERTED.[id]"), "got: {sql}");
             }
@@ -261,7 +276,7 @@ mod tests {
 
     #[test]
     fn upsert_uses_merge() {
-        let sql = s().upsert("users", &["id".into(), "name".into()], "id", 2);
+        let sql = s().upsert("users", &["id".into(), "name".into()], &[], "id", 2);
         assert!(sql.contains("MERGE"), "got: {sql}");
     }
 
@@ -269,7 +284,7 @@ mod tests {
     /// 只差方括号引号与 `@Pn` 占位符。
     #[test]
     fn update_many_uses_from_values() {
-        let sql = s().update_many_stmt("docs", "id", &["name".into()], &[], 1);
+        let sql = s().update_many_stmt("docs", "id", &["name".into()], &[], &[], 1);
         assert_eq!(
             sql,
             "UPDATE [docs] SET [name] = v.[name] FROM (VALUES (@P1, @P2)) AS v([id], [name]) \
@@ -284,7 +299,7 @@ mod tests {
     /// 即纯插入（不是 `WHEN MATCHED THEN DELETE` —— 那会删掉已有的行）。
     #[test]
     fn upsert_with_only_the_pk_column_drops_the_matched_branch() {
-        let sql = s().upsert("users", &["id".into()], "id", 1);
+        let sql = s().upsert("users", &["id".into()], &[], "id", 1);
         assert_eq!(
             sql,
             "MERGE INTO [users] AS [t] USING (VALUES (@P1)) AS [s] ([id]) \

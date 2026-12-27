@@ -21,6 +21,10 @@ async fn health() -> &'static str {
     "OK"
 }
 
+async fn ready() -> &'static str {
+    "OK"
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let middleware = ServiceBuilder::new()
@@ -30,6 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let router = Router::new()
         .route("/", get(hello))
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .layer(middleware);
 
     let http_srv = HttpServer::new("0.0.0.0:8000").router(router);

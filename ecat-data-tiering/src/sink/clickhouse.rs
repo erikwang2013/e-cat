@@ -1,5 +1,5 @@
 // Copyright (c) 2026 erik <erik@erik.xyz> — https://erik.xyz
-//! ClickHouse 冷层 sink：规范化 NDJSON 的 SHA-256、`ecat_tier_checksums` 元数据、抽样回读。
+//! ClickHouse 冷层 sink：规范化 NDJSON 的 SHA-256、`ecat_tier_checksums` 元数据、抽样/全量回读。
 //!
 //! 校验和是规范化 NDJSON 的 SHA-256：按主键排序、列名按字典序、逐行
 //! `serde_json::to_string`。这样热库 `SELECT *` 的列序与 ClickHouse JSONEachRow
@@ -8,10 +8,10 @@ use async_trait::async_trait;
 use ecat_data::{Row, SqlExecutor};
 use ecat_data_clickhouse::ClickhouseClient;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use super::{render_sql_value, sql_string};
 use crate::archive::ColdSink;
+use crate::checksum::{canonical_ndjson, json_i64, sha256_hex, sorted_by_id};
 use crate::{TieringError, validate_ident};
 
 /// 每个 chunk 一行：全量校验和 + 抽样回读所需字段。
@@ -85,6 +85,50 @@ impl ClickhouseSink {
             .await?;
         Ok(())
     }
+
+    async fn stored_meta(
+        &self,
+        table: &str,
+        partition: &str,
+        chunk: u64,
+    ) -> Result<Option<StoredMeta>, TieringError> {
+        let rows = self
+            .client
+            .query(&format!(
+                "SELECT `checksum`, `low_id`, `high_id` FROM {CHECKSUM_TABLE} FINAL \
+                 WHERE `table` = {} AND `partition` = {} AND `chunk` = {chunk}",
+                sql_string(table),
+                sql_string(partition),
+            ))
+            .await?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let checksum = row
+            .get("checksum")
+            .and_then(Value::as_str)
+            .ok_or_else(|| TieringError::Cold("checksum row has no `checksum`".into()))?;
+        let low_id = row
+            .get("low_id")
+            .and_then(json_i64)
+            .ok_or_else(|| TieringError::Cold("checksum row has no `low_id`".into()))?;
+        let high_id = row
+            .get("high_id")
+            .and_then(json_i64)
+            .ok_or_else(|| TieringError::Cold("checksum row has no `high_id`".into()))?;
+        Ok(Some(StoredMeta {
+            checksum: checksum.to_owned(),
+            low_id,
+            high_id,
+        }))
+    }
+}
+
+/// 已提交元数据里用于幂等判断与清理旧行区间的字段。
+struct StoredMeta {
+    checksum: String,
+    low_id: i64,
+    high_id: i64,
 }
 
 #[async_trait]
@@ -99,6 +143,15 @@ impl ColdSink for ClickhouseSink {
         let spec = self.table_spec(table)?;
         validate_ident(partition)?;
         let digest = chunk_digest(rows, &spec.id_col, self.verify_sample)?;
+        self.ensure_metadata_table().await?;
+        // 元数据行是提交点：同 checksum 说明上一次已完整写入，重试不重写数据行。
+        let stored = self.stored_meta(table, partition, chunk).await?;
+        if stored
+            .as_ref()
+            .is_some_and(|meta| meta.checksum == digest.checksum)
+        {
+            return Ok(digest.checksum);
+        }
 
         // 先用值拼出 INSERT；所有值都经 render_sql_value，表名已在白名单内。
         let mut values = String::new();
@@ -115,7 +168,23 @@ impl ColdSink for ClickhouseSink {
             }
             values.push(')');
         }
-        self.ensure_metadata_table().await?;
+        // 上一次可能已写入部分/旧数据行：先按主键区间删掉再整块重写，避免重复行。
+        // 区间覆盖旧提交与本次提交的并集，避免旧 chunk 边界更宽时残留行。
+        // shortcut: 依赖与 verify_chunk 相同的假设——同表 chunk 的 [low_id, high_id] 不重叠。
+        let (delete_low, delete_high) = match &stored {
+            Some(meta) => (
+                meta.low_id.min(digest.low_id),
+                meta.high_id.max(digest.high_id),
+            ),
+            None => (digest.low_id, digest.high_id),
+        };
+        let id = &spec.id_col;
+        self.client
+            .execute(&format!(
+                "ALTER TABLE `{table}` DELETE WHERE `{id}` >= {delete_low} AND `{id}` <= {delete_high} \
+                 SETTINGS mutations_sync = 1"
+            ))
+            .await?;
         self.client
             .execute(&format!("INSERT INTO `{table}` VALUES {values}"))
             .await?;
@@ -164,17 +233,6 @@ impl ColdSink for ClickhouseSink {
         if stored != checksum {
             return Ok(false);
         }
-        let Some(step) = self.verify_sample.map(sample_step) else {
-            return Ok(true);
-        };
-        let sample_checksum = meta
-            .get("sample_checksum")
-            .and_then(Value::as_str)
-            .ok_or_else(|| TieringError::Cold("checksum row has no `sample_checksum`".into()))?;
-        let sample_rows = meta
-            .get("sample_rows")
-            .and_then(json_u64)
-            .ok_or_else(|| TieringError::Cold("checksum row has no `sample_rows`".into()))?;
         let low_id = meta
             .get("low_id")
             .and_then(json_i64)
@@ -184,14 +242,15 @@ impl ColdSink for ClickhouseSink {
             .and_then(json_i64)
             .ok_or_else(|| TieringError::Cold("checksum row has no `high_id`".into()))?;
 
+        // 元数据只是提交点；无论是否抽样都回读冷表，避免只凭元数据判真。
         // 抽样范围读只按 id 区间，不按冷表分区：归档只拿到热库分区名，冷表分区键
         // 可能不存在或命名不同，没有可安全下推的谓词（deferred limitation）。
         // 假设：chunk 按 `id > cursor ORDER BY id` 切分，同表各 chunk 的 id 区间不重叠，
-        // 区间里只有本 chunk 的行。假设不成立（如跨分区回填低 id）时样本校验返回
-        // false → 不 DROP，安全方向。
+        // 区间里只有本 chunk 的行。假设不成立（如跨分区回填低 id）时校验返回 false
+        // → 不 DROP，安全方向。
         //
-        // `FINAL`：数据与元数据两次 INSERT 非原子，元数据失败后的重试会重写数据行；
-        // ReplacingMergeTree 的重复行在这里折叠，样本行数才不会多算。
+        // `FINAL`：数据与元数据两次 INSERT 非原子，重试/替换后可能有旧行残留；
+        // 重复行在这里折叠，回读行数才不会多算。
         // `SETTINGS`：JSONEachRow 默认把 64 位整数写成字符串
         // （`output_format_json_quote_64bit_integers=1`），关掉后冷行与写入侧
         // 热行的 NDJSON 形态一致，其他 Int64 列也不会误判。
@@ -204,7 +263,20 @@ impl ColdSink for ClickhouseSink {
             ))
             .await?;
         let keyed = sorted_by_id(&cold, id)?;
-        let picked = pick_sample(&keyed, step);
+        let Some(rate) = self.verify_sample else {
+            let ordered: Vec<&Row> = keyed.iter().map(|(_, row)| *row).collect();
+            let recomputed = sha256_hex(canonical_ndjson(&ordered, id)?.as_bytes());
+            return Ok(recomputed == stored);
+        };
+        let sample_checksum = meta
+            .get("sample_checksum")
+            .and_then(Value::as_str)
+            .ok_or_else(|| TieringError::Cold("checksum row has no `sample_checksum`".into()))?;
+        let sample_rows = meta
+            .get("sample_rows")
+            .and_then(json_u64)
+            .ok_or_else(|| TieringError::Cold("checksum row has no `sample_rows`".into()))?;
+        let picked = pick_sample(&keyed, sample_step(rate));
         if picked.len() as u64 != sample_rows {
             return Ok(false);
         }
@@ -258,66 +330,12 @@ fn chunk_digest(
     })
 }
 
-fn sorted_by_id<'a>(rows: &'a [Row], id_col: &str) -> Result<Vec<(i64, &'a Row)>, TieringError> {
-    let mut keyed: Vec<(i64, &Row)> = rows
-        .iter()
-        .map(|row| {
-            let id = row.get(id_col).and_then(json_i64).ok_or_else(|| {
-                TieringError::Cold(format!("cold sink row has no integer `{id_col}`"))
-            })?;
-            Ok((id, row))
-        })
-        .collect::<Result<_, TieringError>>()?;
-    keyed.sort_by_key(|(id, _)| *id);
-    Ok(keyed)
-}
-
-/// ClickHouse JSONEachRow 默认把 64 位整数序列化成十进制字符串
-/// （`output_format_json_quote_64bit_integers=1`）；数字与字符串两种形态都接受。
-fn json_i64(value: &Value) -> Option<i64> {
-    match value {
-        Value::Number(n) => n.as_i64(),
-        Value::String(s) => s.parse().ok(),
-        _ => None,
-    }
-}
-
 fn json_u64(value: &Value) -> Option<u64> {
     match value {
         Value::Number(n) => n.as_u64(),
         Value::String(s) => s.parse().ok(),
         _ => None,
     }
-}
-
-/// 规范化 NDJSON：列名按字典序，值用 serde_json 序列化（字符串/数值/布尔/NULL 直出）。
-/// 主键列若是十进制字符串（见 [`json_i64`]）统一写成数值，与写入侧热行一致。
-fn canonical_ndjson(rows: &[&Row], id_col: &str) -> Result<String, TieringError> {
-    let mut out = String::new();
-    for row in rows {
-        out.push('{');
-        let mut columns: Vec<(&str, &Value)> = row.iter().collect();
-        columns.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        for (i, (col, value)) in columns.into_iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            let key = serde_json::to_string(col).map_err(|e| TieringError::Cold(e.to_string()))?;
-            let value = canonical_json_value(col, id_col, value)?;
-            out.push_str(&key);
-            out.push(':');
-            out.push_str(&value);
-        }
-        out.push_str("}\n");
-    }
-    Ok(out)
-}
-
-fn canonical_json_value(col: &str, id_col: &str, value: &Value) -> Result<String, TieringError> {
-    if let (true, Value::String(_), Some(id)) = (col == id_col, value, json_i64(value)) {
-        return Ok(id.to_string());
-    }
-    serde_json::to_string(value).map_err(|e| TieringError::Cold(e.to_string()))
 }
 
 /// 抽样步长 `ceil(1/rate)`；`rate = 1.0` 抽全量。非法 rate 退化为 1（全量）。
@@ -344,13 +362,6 @@ fn pick_sample<'a>(keyed: &[(i64, &'a Row)], step: u64) -> Vec<&'a Row> {
     } else {
         picked
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 #[cfg(test)]

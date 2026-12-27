@@ -11,7 +11,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct MqttConfig {
     pub url: String,
     #[serde(default)]
@@ -33,6 +33,32 @@ pub struct MqttConfig {
     pub cert_file: Option<String>,
     #[serde(default)]
     pub key_file: Option<String>,
+}
+
+/// Hide credentials embedded in a URL's userinfo for Debug output.
+fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    match rest.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://***@{host}"),
+        None => url.to_string(),
+    }
+}
+
+impl std::fmt::Debug for MqttConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MqttConfig")
+            .field("url", &redact_url(&self.url))
+            .field("client_id", &self.client_id)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("tls", &self.tls)
+            .field("ca_file", &self.ca_file)
+            .field("cert_file", &self.cert_file)
+            .field("key_file", &self.key_file)
+            .finish()
+    }
 }
 
 pub struct MqttMq {
@@ -81,7 +107,12 @@ fn client_options(
     if let (Some(u), Some(p)) = (&cfg.username, &cfg.password) {
         opts.set_credentials(u, p);
     }
-    if cfg.tls || cfg.ca_file.is_some() || cfg.cert_file.is_some() || cfg.key_file.is_some() {
+    if cfg.tls
+        || scheme_requires_tls(&cfg.url)
+        || cfg.ca_file.is_some()
+        || cfg.cert_file.is_some()
+        || cfg.key_file.is_some()
+    {
         opts.set_transport(build_transport(cfg)?);
     }
     Ok(opts)
@@ -133,7 +164,13 @@ async fn pump(mut eventloop: EventLoop) {
     }
 }
 
+/// `mqtts://` / `ssl://` schemes mandate TLS even when `tls` flag is false.
+fn scheme_requires_tls(url: &str) -> bool {
+    url.starts_with("mqtts://") || url.starts_with("ssl://")
+}
+
 fn parse_url(url: &str, tls: bool) -> (String, u16) {
+    let tls = tls || scheme_requires_tls(url);
     let trimmed = url
         .strip_prefix("tcp://")
         .or_else(|| url.strip_prefix("mqtt://"))
@@ -378,5 +415,62 @@ mod tests {
     fn parse_url_falls_back_on_invalid_or_missing_port() {
         assert_eq!(parse_url("mqtt://h:abc", false), ("h".into(), 1883));
         assert_eq!(parse_url("mqtt://h:", true), ("h".into(), 8883));
+    }
+
+    #[test]
+    fn secure_schemes_imply_tls_and_port() {
+        assert_eq!(parse_url("mqtts://h", false), ("h".into(), 8883));
+        assert_eq!(parse_url("ssl://h", false), ("h".into(), 8883));
+        assert_eq!(parse_url("mqtts://h:4443", false), ("h".into(), 4443));
+        assert_eq!(parse_url("mqtt://h", false), ("h".into(), 1883));
+    }
+
+    #[test]
+    fn client_options_enables_tls_for_secure_scheme() {
+        let cfg = MqttConfig {
+            url: "mqtts://broker".into(),
+            client_id: None,
+            username: None,
+            password: None,
+            tls: false,
+            ca_file: None,
+            cert_file: None,
+            key_file: None,
+        };
+        let (host, port) = parse_url(&cfg.url, cfg.tls);
+        let opts = client_options(&cfg, host.clone(), port, "id".into()).unwrap();
+        assert!(
+            matches!(opts.transport(), Transport::Tls(_)),
+            "mqtts:// must use TLS transport"
+        );
+
+        let ssl_cfg = MqttConfig {
+            url: "ssl://broker".into(),
+            ..cfg.clone()
+        };
+        let (host, port) = parse_url(&ssl_cfg.url, ssl_cfg.tls);
+        let opts = client_options(&ssl_cfg, host, port, "id".into()).unwrap();
+        assert!(matches!(opts.transport(), Transport::Tls(_)));
+
+        let plain = MqttConfig {
+            url: "tcp://broker".into(),
+            ..cfg
+        };
+        let (host, port) = parse_url(&plain.url, plain.tls);
+        let opts = client_options(&plain, host, port, "id".into()).unwrap();
+        assert!(matches!(opts.transport(), Transport::Tcp));
+    }
+
+    #[test]
+    fn config_debug_redacts_password() {
+        let cfg: MqttConfig = serde_json::from_value(serde_json::json!({
+            "url": "tcp://broker:1883",
+            "username": "u",
+            "password": "super-secret-pw"
+        }))
+        .unwrap();
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-pw"), "got: {dbg}");
+        assert!(dbg.contains("***"), "got: {dbg}");
     }
 }

@@ -225,11 +225,23 @@ impl HbaseClient {
         Ok(url)
     }
 
-    /// Scanner 的 `Location` 可能是绝对 URL 或绝对路径。
+    /// Scanner 的 `Location` 可能是绝对 URL 或绝对路径；必须与 `base_url`
+    /// 同源，否则后续翻页/关闭会把 Basic 认证发给其它主机。
     fn resolve_location(&self, location: &str) -> Result<reqwest::Url, Error> {
-        reqwest::Url::parse(&self.base_url)
-            .and_then(|base| base.join(location))
-            .map_err(|e| backend(format!("hbase: bad scanner Location {location:?}: {e}")))
+        let base = reqwest::Url::parse(&self.base_url)
+            .map_err(|e| backend(format!("hbase: invalid base_url: {e}")))?;
+        let resolved = base
+            .join(location)
+            .map_err(|e| backend(format!("hbase: bad scanner Location {location:?}: {e}")))?;
+        if resolved.scheme() != base.scheme()
+            || resolved.host_str() != base.host_str()
+            || resolved.port_or_known_default() != base.port_or_known_default()
+        {
+            return Err(backend(
+                "hbase: scanner Location origin differs from base_url".into(),
+            ));
+        }
+        Ok(resolved)
     }
 
     async fn response_error(resp: reqwest::Response) -> Error {

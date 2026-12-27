@@ -2,6 +2,8 @@ use super::*;
 use axum::routing::post;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod regression;
+
 async fn spawn_introspection_server(count: &'static AtomicUsize) -> String {
     spawn_introspection_server_with(
         count,
@@ -148,8 +150,8 @@ async fn introspection_ttl_zero_disables_cache() {
 }
 
 /// 任务 #36：缓存只保留白名单 extra claims（默认 iss/aud/scope/roles），
-/// email/phone 等敏感字段不落缓存；miss 路径返回完整 claims，
-/// 缓存命中仅返回白名单字段。
+/// email/phone 等敏感字段不落缓存；miss 与 hit 返回同一份过滤后的 claims，
+/// 避免自定义 claim 首次出现、命中后消失的不一致。
 #[tokio::test]
 async fn cache_stores_only_whitelisted_extra_claims() {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -164,11 +166,19 @@ async fn cache_stores_only_whitelisted_extra_claims() {
         .unwrap()
         .cache_ttl(60);
 
-    let full = introspect_token(&cfg, "tok-1").await.unwrap();
-    assert!(
-        full.extra.contains_key("email"),
-        "miss path keeps full claims"
-    );
+    let miss = introspect_token(&cfg, "tok-1").await.unwrap();
+    for kept in ["iss", "aud", "scope"] {
+        assert!(
+            miss.extra.contains_key(kept),
+            "whitelisted {kept} must be returned"
+        );
+    }
+    for dropped in ["email", "phone", "custom_pii"] {
+        assert!(
+            !miss.extra.contains_key(dropped),
+            "{dropped} must be filtered on miss path too"
+        );
+    }
     let cache = cfg.cache.read().await;
     let (cached, _) = cache
         .entries
@@ -188,10 +198,7 @@ async fn cache_stores_only_whitelisted_extra_claims() {
     }
     drop(cache);
     let hit = introspect_token(&cfg, "tok-1").await.unwrap();
-    assert!(
-        !hit.extra.contains_key("email"),
-        "hit returns whitelisted claims only"
-    );
+    assert_eq!(hit.extra, miss.extra, "hit and miss must match");
 }
 
 /// 任务 #36：白名单可配置；"*" 表示缓存全部 extra 字段（逃生门）。

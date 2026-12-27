@@ -24,6 +24,65 @@ pub(crate) struct UrlQuery {
     pub(crate) trust_server_certificate: bool,
 }
 
+/// 从可能带凭据的连接串中脱敏：URL 形态遮住 userinfo 密码，ADO 形态遮住
+/// `Password=` / `Pwd=` 的值。错误信息里绝不能带出完整连接串。
+pub(crate) fn redact_credentials(input: &str) -> String {
+    if input.contains("://") {
+        let Some((scheme, rest)) = input.split_once("://") else {
+            return input.to_string();
+        };
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(end);
+        let Some((userinfo, hostport)) = authority.rsplit_once('@') else {
+            return input.to_string();
+        };
+        let userinfo = match userinfo.split_once(':') {
+            Some((user, _)) => format!("{user}:***"),
+            None => userinfo.to_string(),
+        };
+        format!("{scheme}://{userinfo}@{hostport}{tail}")
+    } else {
+        redact_ado(input)
+    }
+}
+
+fn redact_ado(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut start = 0;
+    let mut in_braces = false;
+    let mut it = input.char_indices().peekable();
+    while let Some((idx, ch)) = it.next() {
+        match ch {
+            '{' if !in_braces => in_braces = true,
+            '}' if in_braces => {
+                if matches!(it.peek(), Some((_, '}'))) {
+                    it.next();
+                } else {
+                    in_braces = false;
+                }
+            }
+            ';' if !in_braces => {
+                out.push_str(&redact_pair(&input[start..idx]));
+                out.push(';');
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push_str(&redact_pair(&input[start..]));
+    out
+}
+
+fn redact_pair(pair: &str) -> String {
+    let Some((key, _)) = pair.split_once('=') else {
+        return pair.to_string();
+    };
+    match key.trim().to_ascii_lowercase().as_str() {
+        "password" | "pwd" => format!("{key}=***"),
+        _ => pair.to_string(),
+    }
+}
+
 /// 解析查询串（`?encrypt=off&trustservercertificate=true`）。
 ///
 /// 键名与取值都**不区分大小写**（ADO 风格：`TrustServerCertificate=True` 是常见写法）。
@@ -31,17 +90,21 @@ pub(crate) struct UrlQuery {
 pub(crate) fn parse_query(q: &str, url: &str) -> Result<UrlQuery, RdbmsError> {
     let mut out = UrlQuery::default();
     for pair in q.split('&').filter(|p| !p.is_empty()) {
-        let (key, value) = pair
-            .split_once('=')
-            .ok_or_else(|| RdbmsError::Config(format!("查询参数缺少 `=`（{pair:?}，{url}）")))?;
+        let (key, value) = pair.split_once('=').ok_or_else(|| {
+            RdbmsError::Config(format!(
+                "查询参数缺少 `=`（{pair:?}，{}）",
+                redact_credentials(url)
+            ))
+        })?;
         match key.trim().to_ascii_lowercase().as_str() {
             "encrypt" => out.encrypt = Some(parse_encrypt(value.trim())?),
             "trustservercertificate" => out.trust_server_certificate = parse_trust(value.trim())?,
             other => {
                 return Err(RdbmsError::Config(format!(
-                    "不认识的查询参数 {other:?}（{url}）：只支持 `encrypt` 与 \
+                    "不认识的查询参数 {other:?}（{}）：只支持 `encrypt` 与 \
                      `trustservercertificate`，其它 TLS 开关请用 `tls` 字段配置 —— \
-                     不做静默忽略"
+                     不做静默忽略",
+                    redact_credentials(url)
                 )));
             }
         }
@@ -95,5 +158,51 @@ fn parse_trust(v: &str) -> Result<bool, RdbmsError> {
         other => Err(RdbmsError::Config(format!(
             "trustservercertificate 取值不认识: {other:?}（可用: true/yes/1、false/no/0）"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_credentials;
+    use crate::config::MssqlConfig;
+
+    #[test]
+    fn redacts_url_password_and_ado_password_keys() {
+        assert_eq!(
+            redact_credentials("mssql://sa:S3cret@db:1433/app?encrypt=true"),
+            "mssql://sa:***@db:1433/app?encrypt=true"
+        );
+        assert_eq!(redact_credentials("mssql://sa@db/app"), "mssql://sa@db/app");
+        assert_eq!(
+            redact_credentials("Server=db;User Id=sa;Password=S3cret;Pwd=Other"),
+            "Server=db;User Id=sa;Password=***;Pwd=***"
+        );
+        assert_eq!(
+            redact_credentials("Server=db;PASSWORD={a;b}c;Database=app"),
+            "Server=db;PASSWORD=***;Database=app"
+        );
+    }
+
+    #[test]
+    fn error_messages_do_not_leak_credentials() {
+        let url_err = MssqlConfig::from_str("mssql://sa:S3cret@/app").unwrap_err();
+        let msg = url_err.to_string();
+        assert!(!msg.contains("S3cret"), "{msg}");
+        assert!(msg.contains("sa:***"), "{msg}");
+
+        let query_err = MssqlConfig::from_str("mssql://sa:S3cret@db/app?bogus=1").unwrap_err();
+        let msg = query_err.to_string();
+        assert!(!msg.contains("S3cret"), "{msg}");
+
+        let pair_err = MssqlConfig::from_str("mssql://sa:S3cret@db/app?flag").unwrap_err();
+        let msg = pair_err.to_string();
+        assert!(!msg.contains("S3cret"), "{msg}");
+
+        let ado_err =
+            MssqlConfig::from_str("Server=db,notaport;User Id=sa;Password=S3cret").unwrap_err();
+        let msg = ado_err.to_string();
+        assert!(!msg.contains("S3cret"), "{msg}");
+        assert!(msg.contains("Password=***"), "{msg}");
+        assert!(msg.contains("Server=db,notaport"), "{msg}");
     }
 }

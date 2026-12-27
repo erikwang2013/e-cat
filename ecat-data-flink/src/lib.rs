@@ -89,9 +89,12 @@ fn query_timeout(secs: Option<u64>) -> Option<Duration> {
     }
 }
 
-/// 流程内部的错误：`Expired` 表示 404，需要清 session 后重放一次。
+/// 流程内部的错误：`Expired` 表示 404，调用方按阶段决定是否重放。
+///
+/// `after_submit` 为真表示语句已提交（404 来自状态轮询/拉结果）：重放可能让
+/// 非幂等的 DML 再执行一遍。
 enum FlowError {
-    Expired,
+    Expired { after_submit: bool },
     Rdbms(RdbmsError),
 }
 
@@ -105,7 +108,16 @@ impl FlowError {
     fn into_rdbms(self) -> RdbmsError {
         match self {
             Self::Rdbms(e) => e,
-            Self::Expired => RdbmsError::Database("flink: session not found (HTTP 404)".into()),
+            Self::Expired { .. } => {
+                RdbmsError::Database("flink: session not found (HTTP 404)".into())
+            }
+        }
+    }
+
+    fn after_submit(self) -> Self {
+        match self {
+            Self::Expired { .. } => Self::Expired { after_submit: true },
+            other => other,
         }
     }
 }
@@ -197,10 +209,7 @@ impl FlinkClient {
     }
 
     /// 一次 JSON 请求。`404` 一律当作 session 失效 —— Flink 对未知 session/
-    /// operation 的应答；调用方清缓存后重放一次。
-    ///
-    /// shortcut: 404 无法区分「session 过期」与「operation 丢失」，重放会让 DML
-    /// 再执行一遍；网关重启丢 operation 时才会触发，需要幂等 DML 才能安全重放。
+    /// operation 的应答；调用方按阶段决定重放策略。
     async fn send_json(
         &self,
         req: reqwest::RequestBuilder,
@@ -217,7 +226,9 @@ impl FlinkClient {
             .await
             .map_err(|e| RdbmsError::Database(format!("flink: {what}: {e}")))?;
         if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(FlowError::Expired);
+            return Err(FlowError::Expired {
+                after_submit: false,
+            });
         }
         if !status.is_success() {
             return Err(
@@ -228,27 +239,56 @@ impl FlinkClient {
             .map_err(|e| RdbmsError::Database(format!("flink parse {what}: {e}")).into())
     }
 
-    /// 「建 session + 提交 + 轮询 + 拉结果」全流程；404 时清缓存重放**一次**。
+    /// 「建 session + 提交 + 轮询 + 拉结果」全流程。
+    ///
+    /// 404 重放规则：提交前（建 session / 提交语句）的 404 说明语句未被接受，
+    /// 可以重建 session 重试一次；提交后的 404 只对只读 `query` 重放，
+    /// `execute` 可能是非幂等 DML，直接报错避免重复执行。
     async fn flow(&self, sql: &str, want_rows: bool) -> Result<Vec<Row>, RdbmsError> {
         match self.run(sql, want_rows).await {
-            Err(FlowError::Expired) => {
-                *self.session.lock().await = None;
-                self.run(sql, want_rows)
-                    .await
-                    .map_err(FlowError::into_rdbms)
-            }
+            Err(FlowError::Expired { after_submit }) if !after_submit || want_rows => self
+                .run(sql, want_rows)
+                .await
+                .map_err(FlowError::into_rdbms),
             other => other.map_err(FlowError::into_rdbms),
         }
     }
 
     async fn run(&self, sql: &str, want_rows: bool) -> Result<Vec<Row>, FlowError> {
         let session = self.session().await?;
-        let operation = self.submit(&session, sql).await?;
-        self.wait_finished(&session, &operation).await?;
+        let result = self.run_in_session(&session, sql, want_rows).await;
+        if result.is_err() {
+            self.close_session(&session).await;
+        }
+        result
+    }
+
+    async fn run_in_session(
+        &self,
+        session: &str,
+        sql: &str,
+        want_rows: bool,
+    ) -> Result<Vec<Row>, FlowError> {
+        let operation = self.submit(session, sql).await?;
+        self.wait_finished(session, &operation)
+            .await
+            .map_err(FlowError::after_submit)?;
         if want_rows {
-            self.fetch_results(&session, &operation).await
+            self.fetch_results(session, &operation)
+                .await
+                .map_err(FlowError::after_submit)
         } else {
             Ok(Vec::new())
+        }
+    }
+
+    /// 失败后的 best-effort 清理：关闭 session 并清掉缓存，避免复用坏 session。
+    async fn close_session(&self, session: &str) {
+        let url = format!("{}/v1/sessions/{session}", self.base_url);
+        let _ = self.apply_auth(self.client.delete(url)).send().await;
+        let mut cached = self.session.lock().await;
+        if cached.as_deref() == Some(session) {
+            *cached = None;
         }
     }
 
@@ -378,20 +418,31 @@ impl FlinkClient {
                 }
             }
             match body.get("nextResultUri").and_then(|u| u.as_str()) {
-                Some(next) => url = next_url(&self.base_url, next),
+                Some(next) => url = next_url(&self.base_url, next)?,
                 None => return Ok(rows),
             }
         }
     }
 }
 
-/// `nextResultUri` 官方给的是相对路径（`/v1/sessions/.../result/1`），也兼容绝对 URL。
-fn next_url(base_url: &str, next: &str) -> String {
-    if next.starts_with("http://") || next.starts_with("https://") {
-        next.to_string()
-    } else {
-        format!("{base_url}{next}")
+/// `nextResultUri` 官方给的是相对路径（`/v1/sessions/.../result/1`），也兼容
+/// 同源的绝对 URL；跨源一律拒绝，避免把认证头发给服务器指定的其它主机。
+fn next_url(base_url: &str, next: &str) -> Result<String, FlowError> {
+    let base = reqwest::Url::parse(base_url)
+        .map_err(|e| RdbmsError::Database(format!("flink: invalid base_url: {e}")))?;
+    let resolved = base
+        .join(next)
+        .map_err(|e| RdbmsError::Database(format!("flink: invalid nextResultUri: {e}")))?;
+    if resolved.scheme() != base.scheme()
+        || resolved.host_str() != base.host_str()
+        || resolved.port_or_known_default() != base.port_or_known_default()
+    {
+        return Err(RdbmsError::Database(
+            "flink: nextResultUri origin differs from base_url".into(),
+        )
+        .into());
     }
+    Ok(resolved.to_string())
 }
 
 #[async_trait]

@@ -388,6 +388,9 @@ pub fn expand(input: DeriveInput) -> Result<TokenStream> {
                             target_table: <#rel_targets as ::ecat_orm::Entity>::TABLE,
                             foreign_key: #rel_fks,
                             local_key: #rel_lks,
+                            target_soft_delete:
+                                <#rel_targets as ::ecat_orm::Entity>::META.flags.soft_delete,
+                            target_pk: <#rel_targets as ::ecat_orm::Entity>::PK,
                         },
                     )*
                 ],

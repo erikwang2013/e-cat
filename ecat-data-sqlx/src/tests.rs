@@ -6,23 +6,6 @@
 use super::*;
 
 #[test]
-fn percent_encode_special_chars() {
-    assert_eq!(percent_encode("user:pass"), "user%3Apass");
-    assert_eq!(percent_encode("a/b@c"), "a%2Fb%40c");
-    assert_eq!(percent_encode("a#b?c&d=e"), "a%23b%3Fc%26d%3De");
-    assert_eq!(percent_encode("100%"), "100%25");
-    assert_eq!(percent_encode("a+b"), "a%2Bb");
-    assert_eq!(percent_encode("hello world"), "hello%20world");
-}
-
-#[test]
-fn percent_encode_no_special_chars() {
-    assert_eq!(percent_encode("simple"), "simple");
-    assert_eq!(percent_encode("user123"), "user123");
-    assert_eq!(percent_encode(""), "");
-}
-
-#[test]
 fn config_deserialize_basic() {
     let cfg: SqlxConfig = serde_json::from_str(r#"{"url": "postgres://localhost/db"}"#).unwrap();
     assert_eq!(cfg.url, "postgres://localhost/db");

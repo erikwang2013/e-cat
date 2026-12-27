@@ -24,6 +24,7 @@ fn data_point_builder() {
 fn escapes_line_parts() {
     assert_eq!(escape_line_part("a,b c=d\\e"), "a\\,b\\ c\\=d\\\\e");
     assert_eq!(escape_line_part("plain"), "plain");
+    assert_eq!(escape_line_part("a\nb\rc"), "a\\nb\\rc");
 }
 
 #[test]
@@ -32,17 +33,36 @@ fn escapes_field_strings() {
     assert_eq!(escape_field_string("say \"hi\""), "say \\\"hi\\\"");
     assert_eq!(escape_field_string("a\\b"), "a\\\\b");
     assert_eq!(escape_field_string("x y,z"), "x y,z");
+    assert_eq!(escape_field_string("a\nb\rc"), "a\\nb\\rc");
 }
 
-/// mock InfluxDB 的 /api/v2/query 端点，返回给定状态码与错误体。
-async fn spawn_mock_query(status: u16, body: &'static str) -> String {
+type QueryCaptured = std::sync::Arc<std::sync::Mutex<Vec<Vec<(String, String)>>>>;
+
+/// mock InfluxDB 的 /api/v2/query 端点：捕获请求头，返回给定状态码与体。
+async fn spawn_mock_query(status: u16, body: &'static str) -> (String, QueryCaptured) {
+    let captured: QueryCaptured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cap = captured.clone();
     let app = axum::Router::new().route(
         "/api/v2/query",
-        axum::routing::post(move || async move {
-            (
-                axum::http::StatusCode::from_u16(status).unwrap(),
-                axum::response::Response::new(axum::body::Body::from(body)),
-            )
+        axum::routing::post(move |req: axum::http::Request<axum::body::Body>| {
+            let cap = cap.clone();
+            async move {
+                let headers: Vec<(String, String)> = req
+                    .headers()
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.as_str().to_string(),
+                            v.to_str().unwrap_or_default().to_string(),
+                        )
+                    })
+                    .collect();
+                cap.lock().unwrap_or_else(|e| e.into_inner()).push(headers);
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    axum::response::Response::new(axum::body::Body::from(body)),
+                )
+            }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -50,12 +70,12 @@ async fn spawn_mock_query(status: u16, body: &'static str) -> String {
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    format!("http://{addr}")
+    (format!("http://{addr}"), captured)
 }
 
 #[tokio::test]
 async fn query_returns_err_on_http_400() {
-    let base_url = spawn_mock_query(400, r#"{"error":"invalid flux"}"#).await;
+    let (base_url, _captured) = spawn_mock_query(400, r#"{"error":"invalid flux"}"#).await;
     let client = InfluxClient::new(base_url, "org", "bucket", "token");
     let err = client.query("from(bucket: \"x\")").await.unwrap_err();
     assert!(err.to_string().contains("invalid flux"));
@@ -217,10 +237,55 @@ async fn write_propagates_server_error() {
 #[tokio::test]
 async fn query_parses_successful_json_response() {
     let body = r#"{"results":[{"series":[{"name":"cpu"}]}]}"#;
-    let base_url = spawn_mock_query(200, body).await;
+    let (base_url, captured) = spawn_mock_query(200, body).await;
     let client = InfluxClient::new(base_url, "org", "bucket", "token");
     let v = client.query("from(bucket: \"x\")").await.unwrap();
     assert_eq!(v["results"][0]["series"][0]["name"], "cpu");
+
+    let reqs = captured.lock().unwrap_or_else(|e| e.into_inner());
+    let header = |name: &str| {
+        reqs[0]
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(header("accept"), Some("application/json"));
+    assert_eq!(header("content-type"), Some("application/vnd.flux"));
+    assert_eq!(header("authorization"), Some("Token token"));
+}
+
+#[test]
+fn config_debug_redacts_token() {
+    let cfg: InfluxConfig = serde_json::from_value(serde_json::json!({
+        "base_url": "http://localhost:8086",
+        "org": "o",
+        "bucket": "b",
+        "token": "super-secret-token"
+    }))
+    .unwrap();
+    let dbg = format!("{cfg:?}");
+    assert!(!dbg.contains("super-secret-token"), "got: {dbg}");
+    assert!(dbg.contains("***"), "got: {dbg}");
+}
+
+#[tokio::test]
+async fn write_escapes_newlines_to_prevent_line_injection() {
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let base_url = spawn_mock_write(captured.clone(), 200, "").await;
+    let client = InfluxClient::new(base_url, "org", "bucket", "t");
+
+    let point = DataPoint::new("evil\nmeasurement")
+        .with_tag("k", "v\r\nfake")
+        .with_field("s", FieldValue::String("a\nb\rc".into()));
+    client.write(&[point]).await.unwrap();
+
+    let reqs = captured.lock().unwrap_or_else(|e| e.into_inner());
+    let body = &reqs[0].body;
+    assert_eq!(body.lines().count(), 1, "injected line in: {body:?}");
+    assert!(!body.contains('\r'), "raw CR in: {body:?}");
+    assert!(body.contains("evil\\nmeasurement"), "{body:?}");
+    assert!(body.contains("k=v\\r\\nfake"), "{body:?}");
+    assert!(body.contains("\"a\\nb\\rc\""), "{body:?}");
 }
 
 #[tokio::test]

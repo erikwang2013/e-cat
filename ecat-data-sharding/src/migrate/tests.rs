@@ -14,6 +14,8 @@ use crate::{ShardAlgorithm, ShardCatalog, ShardEndpoint, ShardRouter, ShardTable
 
 use super::{KeyRange, ShardMigrator, ShardMove, ShardPlan};
 
+mod stale;
+
 async fn db() -> Arc<dyn RdbmsClient> {
     let params = PoolParams {
         max_connections: 1,
@@ -325,12 +327,14 @@ struct FenceState {
 
 struct FakeFence {
     state: tokio::sync::Mutex<FenceState>,
+    reject_renew: std::sync::atomic::AtomicBool,
 }
 
 impl FakeFence {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             state: tokio::sync::Mutex::new(FenceState::default()),
+            reject_renew: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -340,6 +344,11 @@ impl FakeFence {
 
     async fn releases(&self) -> u32 {
         self.state.lock().await.releases
+    }
+
+    fn reject_renews(&self) {
+        self.reject_renew
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -363,6 +372,9 @@ impl DistributedLock for FakeFence {
     }
 
     async fn renew(&self, _key: &str, token: &str, _ttl: Duration) -> Result<(), LockError> {
+        if self.reject_renew.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(LockError::Other("token mismatch".into()));
+        }
         let state = self.state.lock().await;
         if state.holder.as_deref() != Some(token) {
             return Err(LockError::Other("token mismatch".into()));

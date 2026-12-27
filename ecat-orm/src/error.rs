@@ -38,6 +38,10 @@ pub enum OrmError {
     #[error("migration version {0} is not applied or not declared")]
     MigrationNotApplied(i64),
 
+    /// 迁移列表里出现重复版本号：执行顺序与版本表主键都会失义。
+    #[error("duplicate migration version {0}")]
+    DuplicateMigrationVersion(i64),
+
     /// 元数据与数据不匹配（如 `from_row` 拿到 NULL 但字段非 `Option`）。
     #[error("column `{column}` is NULL but the field is not optional")]
     UnexpectedNull { column: &'static str },
@@ -86,6 +90,9 @@ mod tests {
         let e = OrmError::MigrationNotApplied(7);
         assert!(e.to_string().contains('7'), "got: {e}");
         assert!(matches!(e, OrmError::MigrationNotApplied(7)));
+        let e = OrmError::DuplicateMigrationVersion(3);
+        assert!(e.to_string().contains('3'), "got: {e}");
+        assert!(matches!(e, OrmError::DuplicateMigrationVersion(3)));
     }
 
     #[test]

@@ -102,6 +102,14 @@ async fn wf_start_trigger_code(Form(form): Form<HashMap<String, String>>) -> Res
     Json(json!({"code": 0, "msg": "success", "data": 555})).into_response()
 }
 
+async fn wf_start_capture(
+    State(captured): State<Arc<std::sync::Mutex<Option<String>>>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    *captured.lock().unwrap() = form.get("scheduleTime").cloned();
+    Json(json!({"code": 0, "msg": "success", "data": [777]})).into_response()
+}
+
 async fn wf_poll(
     State(polls): State<Arc<AtomicUsize>>,
     Query(query): Query<HashMap<String, String>>,
@@ -311,4 +319,64 @@ fn api_style_defaults_to_workflow_and_rejects_unknown() {
         .err()
         .expect("未知 api_style 必须被拒");
     assert!(matches!(err, WorkflowError::Config(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn schedule_time_uses_configured_timezone_offset() {
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let app = Router::new().nest(
+        API,
+        Router::new()
+            .route(
+                format!("/projects/{PROJECT}/executors/start-workflow-instance").as_str(),
+                post(wf_start_capture),
+            )
+            .with_state(Arc::clone(&captured)),
+    );
+    let url = serve(app).await;
+    let fmt = time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
+    let mut times = Vec::new();
+    for offset in [0, 8] {
+        let client = client_from(json!({
+            "base_url": format!("{url}{API}"),
+            "project_code": 1234567890123_i64,
+            "timezone_offset_hours": offset,
+        }));
+        client
+            .trigger(&WorkflowId("42".into()), Value::Null)
+            .await
+            .expect("trigger");
+        let raw = captured.lock().unwrap().take().expect("scheduleTime");
+        times.push(time::PrimitiveDateTime::parse(&raw, &fmt).unwrap());
+    }
+    let delta = (times[1] - times[0]).whole_seconds();
+    assert!((delta - 8 * 3600).abs() <= 1, "delta = {delta}s");
+}
+
+#[test]
+fn timezone_offset_is_validated_and_config_debug_redacts_secrets() {
+    let cfg: DolphinSchedulerConfig = serde_json::from_value(json!({
+        "base_url": "http://127.0.0.1:1",
+        "project_code": 7,
+        "timezone_offset_hours": 24,
+    }))
+    .unwrap();
+    let err = DolphinSchedulerClient::from_config(cfg)
+        .err()
+        .expect("timezone_offset_hours 超出范围必须被拒");
+    assert!(matches!(err, WorkflowError::Config(_)), "got {err:?}");
+
+    let cfg: DolphinSchedulerConfig = serde_json::from_value(json!({
+        "base_url": "https://ds.example.com",
+        "project_code": 7,
+        "token": "ds-secret-token",
+        "password": "ds-secret-pass",
+        "headers": {"X-Api-Key": "header-secret"},
+    }))
+    .unwrap();
+    let dbg = format!("{cfg:?}");
+    for secret in ["ds-secret-token", "ds-secret-pass", "header-secret"] {
+        assert!(!dbg.contains(secret), "leaked {secret}: {dbg}");
+    }
+    assert!(dbg.contains("***"), "{dbg}");
 }

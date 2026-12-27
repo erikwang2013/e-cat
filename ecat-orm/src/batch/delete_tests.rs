@@ -237,3 +237,89 @@ async fn delete_where_round_trips_on_a_real_database() {
     let rows = db.query("SELECT id FROM docs").await.unwrap();
     assert!(rows.is_empty(), "hard_delete_where 必须真的删掉行");
 }
+
+/// 固定条件（非 In）在每个分块里都要重复，本身超过预算就永远发不出合法语句 ——
+/// 报错而不是发一条超限 SQL。
+#[tokio::test]
+async fn fixed_conditions_exceeding_the_budget_are_rejected() {
+    let s = spy(Dialect::Sqlite, 1);
+    let f: Vec<Expr> = (0..1000)
+        .map(|i| Expr::Cmp {
+            column: "id".into(),
+            op: Op::Eq,
+            value: json!(i),
+        })
+        .collect();
+    let err = delete_where(&s, U::META, &f, true).await.unwrap_err();
+    assert!(
+        matches!(&err, OrmError::Rdbms(RdbmsError::Database(m)) if m.contains("budget")),
+        "got: {err:?}"
+    );
+    assert!(s.calls().is_empty(), "校验失败不得发语句");
+}
+
+/// 短的 In 用不完自己的份额时应当把预算让给长的 In（注水分配）：
+/// 1 个值 + 1000 个值 @999 → 998/2 两块，而不是平分导致的 3 块。
+#[tokio::test]
+async fn short_in_filters_yield_budget_to_long_ones() {
+    let s = spy(Dialect::Sqlite, 1);
+    let f = vec![
+        Expr::In {
+            column: "id".into(),
+            values: vec![json!(1)],
+            negated: false,
+        },
+        Expr::In {
+            column: "name".into(),
+            values: (0..1000).map(|i| json!(format!("n{i}"))).collect(),
+            negated: false,
+        },
+    ];
+    delete_where(&s, U::META, &f, true).await.unwrap();
+    let calls = s.calls();
+    assert_eq!(calls.len(), 2, "短 In 不应白占 499 份额: {calls:?}");
+    assert_eq!(calls[0].1.len(), 999);
+    assert_eq!(calls[1].1.len(), 3);
+}
+
+/// 空 In 不需要参数，不参与预算分配（否则 1000 个值的 In 会被它挤成 3 块）。
+#[tokio::test]
+async fn empty_in_filters_do_not_consume_budget_share() {
+    let s = spy(Dialect::Sqlite, 1);
+    let f = vec![
+        Expr::In {
+            column: "name".into(),
+            values: vec![],
+            negated: false,
+        },
+        Expr::In {
+            column: "id".into(),
+            values: (0..1000).map(|i| json!(i)).collect(),
+            negated: false,
+        },
+    ];
+    delete_where(&s, U::META, &f, true).await.unwrap();
+    let calls = s.calls();
+    assert_eq!(calls.len(), 2, "空 In 不占份额: {calls:?}");
+    assert_eq!(calls[0].1.len(), 999);
+    assert_eq!(calls[1].1.len(), 1);
+}
+
+/// 多个 In 的笛卡尔积超过上限时报错，不把语句数放大到不可控。
+#[tokio::test]
+async fn cartesian_explosion_is_rejected_before_issuing_statements() {
+    let s = spy(Dialect::Sqlite, 1);
+    let f: Vec<Expr> = (0..6)
+        .map(|i| Expr::In {
+            column: if i % 2 == 0 { "id" } else { "name" }.into(),
+            values: (0..1000).map(|j| json!(j)).collect(),
+            negated: false,
+        })
+        .collect();
+    let err = delete_where(&s, U::META, &f, true).await.unwrap_err();
+    assert!(
+        matches!(&err, OrmError::Rdbms(RdbmsError::Database(m)) if m.contains("statements")),
+        "got: {err:?}"
+    );
+    assert!(s.calls().is_empty());
+}

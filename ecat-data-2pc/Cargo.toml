@@ -21,7 +21,7 @@ ecat-lock = { version = "10.0.0", path = "../ecat-lock" }
 serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing.workspace = true
 uuid = { version = "1", features = ["v4"] }
 ecat-data-sqlx = { workspace = true, optional = true }

@@ -177,7 +177,7 @@ async fn belongs_to_matches_the_target_key_not_the_subject_pk() {
     assert_eq!(calls.len(), 2);
     assert_eq!(
         calls[1].0,
-        r#"SELECT * FROM "rb_tags" WHERE "code" IN (?, ?)"#
+        r#"SELECT * FROM "rb_tags" WHERE "code" IN (?, ?) ORDER BY "code""#
     );
     assert_eq!(
         calls[1].1,
@@ -205,6 +205,32 @@ async fn has_one_keeps_the_first_row() {
         .expect("fetch must succeed");
 
     assert_eq!(users[0].profile.as_ref().map(|p| p.id), Some(20));
+    assert_eq!(
+        db.calls()[1].0,
+        r#"SELECT * FROM "rb_profiles" WHERE "user_id" IN (?) ORDER BY "id""#,
+        "单值关联必须按目标主键排序，否则取第一行不确定"
+    );
+}
+
+/// 目标实体带 `soft_delete` 时，预加载必须追加 `<col> IS NULL` 过滤。
+#[tokio::test]
+async fn preloading_filters_soft_deleted_targets() {
+    let db = Queue::new(Dialect::Sqlite);
+    db.push(vec![rb_user_row(1, "alice", "red")]);
+    db.push(vec![rb_soft_post_row(10, 1, None)]);
+
+    let users = RbUser::query()
+        .with(&[RbUserRelation::SoftPosts])
+        .fetch(&db)
+        .await
+        .expect("fetch must succeed");
+
+    let calls = db.calls();
+    assert_eq!(
+        calls[1].0,
+        r#"SELECT * FROM "rb_soft_posts" WHERE "user_id" IN (?) AND "deleted_at" IS NULL"#
+    );
+    assert_eq!(users[0].soft_posts.len(), 1);
 }
 
 /// 未声明的关联名必须在发关联查询前就报错。
@@ -291,7 +317,7 @@ async fn in_lists_are_chunked_by_the_dialect_limit() {
     assert_eq!(calls[0].1.len(), 999);
     assert_eq!(
         calls[1].0,
-        r#"SELECT * FROM "probe_targets" WHERE "owner" IN (?)"#
+        r#"SELECT * FROM "probe_targets" WHERE "owner" IN (?) ORDER BY "id""#
     );
     assert_eq!(calls[1].1.len(), 1);
 }

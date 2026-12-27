@@ -276,6 +276,27 @@ async fn query_empty_body_returns_no_rows() {
 }
 
 #[tokio::test]
+async fn query_propagates_http_error() {
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let base_url = spawn_mock(captured.clone(), 502, "bad gateway", None).await;
+    let client = ClickhouseClient::new(base_url, "default");
+    let err = ecat_data::SqlExecutor::query(&client, "SELECT 1")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("bad gateway"), "got: {err}");
+
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let base_url = spawn_mock(captured.clone(), 504, "", None).await;
+    let client = ClickhouseClient::new(base_url, "default");
+    assert!(
+        ecat_data::SqlExecutor::query(&client, "SELECT 1")
+            .await
+            .is_err(),
+        "502/504 空 body 不能当成 0 行成功"
+    );
+}
+
+#[tokio::test]
 async fn query_unparseable_line_returns_error_with_snippet() {
     let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let base_url = spawn_mock(captured.clone(), 200, "{\"id\":1}\nnot json\n", None).await;

@@ -49,13 +49,14 @@ where
 
 /// `from_config` 把超时、并发上限与熔断配置都真的接上了。
 ///
-/// breaker 那半条用一份**非默认**配置（`failure_ratio: 1.1`，不可能触发）并推到
-/// 5 次失败：配置生效时仍 `Closed`，用了默认阈值（0.5）则会 `Open` —— 能区分两者。
+/// breaker 那半条用一份**非默认**配置（`failure_ratio: 0.9`）并凑满 5 个样本
+/// （4 失败 + 1 成功，失败率 0.8）：配置生效时仍 `Closed`，用了默认阈值（0.5）则会
+/// `Open` —— 能区分两者。
 #[tokio::test]
 async fn config_wires_timeout_concurrency_and_breaker() {
     let cfg: SparkConfig = serde_json::from_str(
         r#"{"base_url":"http://127.0.0.1:1","query_timeout_secs":1,
-            "max_concurrency":3,"breaker":{"failure_ratio":1.1}}"#,
+            "max_concurrency":3,"breaker":{"failure_ratio":0.9}}"#,
     )
     .unwrap();
     let c = SparkClient::from_config(cfg).unwrap();
@@ -68,13 +69,14 @@ async fn config_wires_timeout_concurrency_and_breaker() {
     assert_eq!(c.breaker().state(), BreakerState::Closed);
 
     let fail = || async { Err::<(), &str>("backend down") };
-    for _ in 0..5 {
+    for _ in 0..4 {
         let _ = c.breaker().call(fail).await;
     }
+    let _ = c.breaker().call(|| async { Ok::<(), &str>(()) }).await;
     assert_eq!(
         c.breaker().state(),
         BreakerState::Closed,
-        "配置里的 failure_ratio: 1.1 没生效（退回了默认 0.5？5 次失败本该打不开）"
+        "配置里的 failure_ratio: 0.9 没生效（退回了默认 0.5？4/5 失败本该开断）"
     );
     assert_eq!(c.breaker().opened_total(), 0);
 }

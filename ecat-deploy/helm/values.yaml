@@ -10,7 +10,7 @@ nodeId:
 
 image:
   repository: ecat-app
-  tag: latest
+  tag: "10.0.0"
   pullPolicy: IfNotPresent
 
 mysql:
@@ -20,6 +20,16 @@ mysql:
   image:
     repository: mysql
     tag: "8.4" # "8.4" 或 "9"
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+  persistence:
+    enabled: true
+    size: 8Gi
 
 # 口令一律从 Secret 读取，values.yaml 不出现任何密码。
 # Secret 需含 mysql-root-password（MySQL）与 mysql-dsn（应用）两个键。

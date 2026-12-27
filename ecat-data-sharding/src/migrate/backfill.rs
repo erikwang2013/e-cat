@@ -42,11 +42,12 @@ impl ShardMigrator {
         if matches!(job.phase, Phase::Verified | Phase::Cutover | Phase::Done) {
             return Ok(());
         }
-        if job.phase == Phase::RolledBack {
+        if matches!(job.phase, Phase::Pending | Phase::RolledBack) {
             // 回滚后重新迁移：游标通常已在末尾；重新标记为回填中，
             // 让 verify 重新核对目标分片后再允许 cutover。
+            self.transition_job(&move_id(mv), job.phase, Phase::Backfilling)
+                .await?;
             job.phase = Phase::Backfilling;
-            self.save_job(mv, &job).await?;
         }
         let source = self.client(&mv.from)?;
         let target = self.client(&mv.to)?;
@@ -79,7 +80,7 @@ impl ShardMigrator {
                 ShardError::Database(format!("failed to encode migration cursor: {e}"))
             })?);
             job.phase = Phase::Backfilling;
-            self.save_job(mv, &job).await?;
+            self.save_job(mv, &job, Phase::Backfilling).await?;
             report.moved_rows = report.moved_rows.saturating_add(copied);
             report.chunks += 1;
         }
@@ -127,7 +128,7 @@ impl ShardMigrator {
     }
 
     /// 目标端幂等 upsert；冲突键为目录里的主键列。
-    async fn upsert_row(
+    pub(super) async fn upsert_row(
         &self,
         target: &Arc<dyn RdbmsClient>,
         mv: &ShardMove,

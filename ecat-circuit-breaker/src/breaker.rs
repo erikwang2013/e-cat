@@ -61,6 +61,22 @@ fn default_open_duration() -> Duration {
     Duration::from_secs(10)
 }
 
+/// 修正外部/配置文件传入的极端配置：
+/// - `half_open_probes == 0` 会让半开态永远无探测可放行（永久拒绝）；
+/// - `window < 1ms`（尤其 ZERO）会让滑动窗口每次读写都立即清零；
+/// - 负值/NaN 失败率会让 `ratio >= threshold` 判断失真；`> 1.0` 是文档约定的
+///   「永不触发」写法（如 `1.1`），必须保留，不能夹到 `1.0`。
+pub(crate) fn sanitize_config(mut config: BreakerConfig) -> BreakerConfig {
+    config.half_open_probes = config.half_open_probes.max(1);
+    config.window = config.window.max(Duration::from_millis(1));
+    config.failure_ratio = if config.failure_ratio.is_nan() {
+        default_failure_ratio()
+    } else {
+        config.failure_ratio.max(0.0)
+    };
+    config
+}
+
 /// `Duration` ↔ 秒的 serde 适配：配置里写 `window: 30`，
 /// 而不是 serde 默认给的 `{secs, nanos}` 结构体。
 mod duration_secs {
@@ -100,6 +116,18 @@ pub(crate) struct Inner {
     pub(crate) opened_total: u64,
 }
 
+/// 调用发起时捕获的角色，await 之后只按此角色迁移状态。
+///
+/// 不能等返回后再看 `inner.state`：一个从 Closed 发起、跨越了
+/// `Closed → Open → HalfOpen` 的慢调用返回时若被当成半开探测，
+/// 会用陈旧结果错误关闭或重新打开半开态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallRole {
+    Closed,
+    /// 半开探测，包括冷却后执行 `Open → HalfOpen` 迁移的那次调用。
+    HalfOpenProbe,
+}
+
 /// 熔断器：`Open` 时不调用下游，直接快速失败。
 ///
 /// 不依赖 tower，供非 tower 场景（如 RDBMS 端点路由）逐端点持有。
@@ -111,6 +139,7 @@ pub struct Breaker {
 
 impl Breaker {
     pub fn new(config: BreakerConfig) -> Self {
+        let config = sanitize_config(config);
         let inner = Inner {
             state: BreakerState::Closed,
             window: SlidingWindow::new(config.window),
@@ -134,7 +163,7 @@ impl Breaker {
     ///
     /// - 熔断器 `Open` → **不调用 `f`**，直接返回 `Err(BreakerError::Open)`
     /// - 半开态 → 放行 `half_open_probes` 个探测
-    /// - `Ok`/`Err` 按 `classify` 的判据记入滑动窗口
+    /// - `Ok`/`Err` 按 classify 判据记入滑动窗口；`call` 把所有 `Err` 视为失败
     pub async fn call<F, Fut, T, E>(&self, f: F) -> Result<T, BreakerError<E>>
     where
         F: FnOnce() -> Fut,
@@ -142,58 +171,85 @@ impl Breaker {
         T: 'static,
         E: std::fmt::Display,
     {
-        let permit = {
+        self.call_classified(f, |_| true).await
+    }
+
+    /// 与 [`call`](Self::call) 相同，但由调用方判定返回的 `Err` 是否计为失败：
+    /// `is_failure(&e) == false` 的 `Err`（如 404/业务预期错误）按成功样本记入窗口。
+    /// `Ok` 响应仍走构造时配置的 `classify` 回调。
+    pub async fn call_classified<F, Fut, T, E, C>(
+        &self,
+        f: F,
+        is_failure: C,
+    ) -> Result<T, BreakerError<E>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>> + Send,
+        T: 'static,
+        E: std::fmt::Display,
+        C: Fn(&E) -> bool,
+    {
+        let (role, permit) = {
             let mut inner = self.lock();
             match inner.state {
                 BreakerState::Open => {
-                    if let Some(opened_at) = inner.opened_at {
-                        if opened_at.elapsed() >= self.config.open_duration {
-                            tracing::info!("circuit breaker: open → half-open");
-                            inner.state = BreakerState::HalfOpen;
-                            inner.half_open_count = 0;
-                        } else {
-                            return Err(BreakerError::Open);
-                        }
+                    let cooled = inner
+                        .opened_at
+                        .is_none_or(|t| t.elapsed() >= self.config.open_duration);
+                    if cooled {
+                        tracing::info!("circuit breaker: open → half-open");
+                        inner.state = BreakerState::HalfOpen;
+                        inner.half_open_count = 0;
+                        // 迁移这一跳不借名额（与原实现一致），但按半开探测角色收尾。
+                        (CallRole::HalfOpenProbe, None)
+                    } else {
+                        return Err(BreakerError::Open);
                     }
-                    // 迁移这一跳不借名额（与原实现一致）。
-                    None
                 }
                 BreakerState::HalfOpen => {
                     if inner.half_open_count >= self.config.half_open_probes {
                         return Err(BreakerError::ProbesExhausted);
                     }
                     inner.half_open_count += 1;
-                    Some(ProbePermit {
-                        breaker: self,
-                        armed: true,
-                    })
+                    (
+                        CallRole::HalfOpenProbe,
+                        Some(ProbePermit {
+                            breaker: self,
+                            armed: true,
+                        }),
+                    )
                 }
-                BreakerState::Closed => None,
+                BreakerState::Closed => (CallRole::Closed, None),
             }
         };
 
         let result = f().await;
         let mut inner = self.lock();
 
-        match &result {
+        let failed = match &result {
             Ok(resp) => {
                 // 配置 classify 回调后，业务失败响应（如 HTTP 5xx）
                 // 也计入失败窗口；未配置时传输成功一律计成功（兼容）。
-                let is_failure = self
-                    .classify
+                self.classify
                     .as_ref()
-                    .is_some_and(|c| c(resp as &dyn std::any::Any));
-                inner.window.record(!is_failure);
+                    .is_some_and(|c| c(resp as &dyn std::any::Any))
             }
             Err(e) => {
-                tracing::warn!(error = %e, "circuit breaker: request failed");
-                inner.window.record(false);
+                let failure = is_failure(e);
+                if failure {
+                    tracing::warn!(error = %e, "circuit breaker: request failed");
+                }
+                failure
             }
-        }
+        };
+        inner.window.record(!failed);
 
-        match inner.state {
-            BreakerState::Closed => {
-                if inner.window.total() >= 5
+        match role {
+            CallRole::Closed => {
+                // 只允许仍是 Closed 时由 Closed 发起的调用触发打开。
+                if inner.state == BreakerState::Closed
+                    && inner.window.total() >= 5
+                    && inner.window.failures() >= 1
                     && inner.window.failure_ratio() >= self.config.failure_ratio
                 {
                     tracing::warn!(
@@ -205,21 +261,24 @@ impl Breaker {
                     inner.opened_total += 1;
                 }
             }
-            BreakerState::HalfOpen => {
-                if result.is_ok() {
-                    tracing::info!("circuit breaker: half-open → closed");
-                    inner.state = BreakerState::Closed;
-                    inner.opened_at = None;
-                    // 清空窗口，否则旧的高失败率会立即再次触发 open。
-                    inner.window.clear();
-                } else {
-                    tracing::warn!("circuit breaker: half-open → open (probe failed)");
-                    inner.state = BreakerState::Open;
-                    inner.opened_at = Some(Instant::now());
-                    inner.opened_total += 1;
+            CallRole::HalfOpenProbe => {
+                // 只有仍在 HalfOpen 时才允许探测结果迁移状态；
+                // 探测已重开/已关闭后，其余在飞探测的陈旧结果不再改状态。
+                if inner.state == BreakerState::HalfOpen {
+                    if !failed {
+                        tracing::info!("circuit breaker: half-open → closed");
+                        inner.state = BreakerState::Closed;
+                        inner.opened_at = None;
+                        // 清空窗口，否则旧的高失败率会立即再次触发 open。
+                        inner.window.clear();
+                    } else {
+                        tracing::warn!("circuit breaker: half-open → open (probe failed)");
+                        inner.state = BreakerState::Open;
+                        inner.opened_at = Some(Instant::now());
+                        inner.opened_total += 1;
+                    }
                 }
             }
-            BreakerState::Open => {}
         }
 
         // 探测已记录 ⇒ 名额归还的责任已由状态机承担，撤销 Drop 里的归还。
@@ -315,165 +374,4 @@ pub enum BreakerError<E> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 连续失败触发 `Open` 后，`state()` 必须报告 `Open` ——
-    /// 这是 `RdbmsRouting` 跳过已熔断端点的唯一依据。
-    #[tokio::test]
-    async fn state_reports_open_after_repeated_failures() {
-        let breaker = Breaker::new(BreakerConfig::default());
-        assert_eq!(breaker.state(), BreakerState::Closed);
-
-        for _ in 0..5 {
-            let r: Result<(), BreakerError<std::io::Error>> = breaker
-                .call(|| async { Err::<(), std::io::Error>(std::io::Error::other("fail")) })
-                .await;
-            assert!(matches!(r, Err(BreakerError::Inner(_))));
-        }
-
-        assert_eq!(breaker.state(), BreakerState::Open);
-    }
-
-    /// 连续打 5 次失败把熔断器打到 `Open`。
-    async fn trip(breaker: &Breaker) {
-        for _ in 0..5 {
-            let r: Result<(), BreakerError<std::io::Error>> = breaker
-                .call(|| async { Err::<(), std::io::Error>(std::io::Error::other("fail")) })
-                .await;
-            assert!(matches!(r, Err(BreakerError::Inner(_))));
-        }
-    }
-
-    /// **冷却期过后 `state()` 必须报告 `HalfOpen`。**
-    ///
-    /// 这是「跳过 `Open` 端点」那类调用方（如 `RdbmsRouting`）能恢复的**唯一**途径：
-    /// 真正的迁移在 `call` 里，而被跳过的端点没人调 `call` —— `state()` 不转换的话，
-    /// **任何失败过的端点被永久排除**，读能力单调缩水。
-    ///
-    /// `open_duration = ZERO` 让冷却期立即过去 —— 测试**不依赖时间**，无 flake。
-    #[tokio::test]
-    async fn state_reports_half_open_once_the_cooldown_has_elapsed() {
-        let breaker = Breaker::new(BreakerConfig {
-            open_duration: Duration::ZERO,
-            ..BreakerConfig::default()
-        });
-        trip(&breaker).await;
-        assert_eq!(
-            breaker.state(),
-            BreakerState::HalfOpen,
-            "冷却期已过 ⇒ 必须报告 HalfOpen，否则端点被永久排除"
-        );
-    }
-
-    /// 反向对照：冷却期**未过**时仍报 `Open`。
-    ///
-    /// 没有这条，上一条可能被实现成「恒 `HalfOpen`」而照样通过。
-    #[tokio::test]
-    async fn state_stays_open_while_the_cooldown_is_running() {
-        let breaker = Breaker::new(BreakerConfig {
-            open_duration: Duration::from_secs(600),
-            ..BreakerConfig::default()
-        });
-        trip(&breaker).await;
-        assert_eq!(breaker.state(), BreakerState::Open);
-    }
-
-    /// `opened_total` 数的是**打开次数**，不是当前状态 ——
-    /// 只断言「打开后 ≥1」是空验收（一个恒返回 1 的实现也能过）。
-    /// 这里驱动两次独立的打开：首次按失败率、之后由半开探测失败重新打开。
-    #[tokio::test]
-    async fn opened_total_counts_each_open_not_the_state() {
-        let cfg = BreakerConfig {
-            open_duration: Duration::from_millis(20),
-            ..BreakerConfig::default()
-        };
-        let b = Breaker::new(cfg);
-        assert_eq!(b.opened_total(), 0, "初始不得已经计过数");
-
-        let fail = || async { Err::<(), &str>("backend down") };
-        // 窗口的样本下限是 5（`breaker.rs:134` 的 `window.total() >= 5`），
-        // 恰好打满才触发打开。
-        for _ in 0..5 {
-            let _ = b.call(fail).await;
-        }
-        assert_eq!(b.state(), BreakerState::Open);
-        assert_eq!(b.opened_total(), 1);
-
-        // 冷却 → 半开 → 探测失败 → 重新打开，计到 2。
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let _ = b.call(fail).await;
-        assert_eq!(b.opened_total(), 2, "半开探测失败重新打开必须再计一次");
-    }
-
-    /// 三个状态的编码是**对外契约**（告警规则里写死了这些数），
-    /// 逐个钉住而不是只钉一个 —— 只钉一个的话，改另一个的映射不会被发现。
-    #[test]
-    fn state_codes_are_the_metric_contract() {
-        assert_eq!(BreakerState::Closed.code(), 0);
-        assert_eq!(BreakerState::Open.code(), 1);
-        assert_eq!(BreakerState::HalfOpen.code(), 2);
-    }
-
-    /// serde 默认值必须与 `Default` **逐字段相同** ——
-    /// 配置文件省略字段与代码里 `BreakerConfig::default()` 是两条路径，
-    /// 分叉了就是「同一份配置在两种构造方式下行为不同」。
-    #[test]
-    fn deserialized_defaults_match_default_impl() {
-        let from_json: BreakerConfig = serde_json::from_str("{}").unwrap();
-        let d = BreakerConfig::default();
-        assert_eq!(from_json.failure_ratio, d.failure_ratio);
-        assert_eq!(from_json.window, d.window);
-        assert_eq!(from_json.half_open_probes, d.half_open_probes);
-        assert_eq!(from_json.open_duration, d.open_duration);
-
-        // 显式给值也要生效（只测 `{}` 的话，一个忽略输入的实现也能过）。
-        let given: BreakerConfig =
-            serde_json::from_str(r#"{"failure_ratio": 0.9, "window": 5}"#).unwrap();
-        assert_eq!(given.failure_ratio, 0.9);
-        assert_eq!(given.window, Duration::from_secs(5));
-    }
-
-    /// 被取消的探测**必须**归还名额。
-    ///
-    /// 借出名额（`breaker.rs:107`）在 `f().await`（`:113`）之前，而名额的用掉
-    /// （`:116-159` 的记录逻辑）在 await 之后 —— 中间的 future 一旦被 drop，
-    /// 名额就丢了。`half_open_probes` 次之后熔断器永久停在 `HalfOpen`
-    /// （每次调用直接 `ProbesExhausted`），**没有任何路径能恢复**。
-    ///
-    /// 这里用 `tokio::time::timeout` 制造 drop —— 它正是 5a / 5b 给每个后端
-    /// 套的那一层，也是线上最常见的取消源。
-    #[tokio::test]
-    async fn cancelled_half_open_probes_return_their_permit() {
-        let cfg = BreakerConfig {
-            open_duration: Duration::from_millis(20),
-            ..BreakerConfig::default()
-        };
-        let probes = cfg.half_open_probes;
-        let b = Breaker::new(cfg);
-
-        // 打满窗口的样本下限（5，见 `breaker.rs:134`）把熔断器打开。
-        let fail = || async { Err::<(), &str>("backend down") };
-        for _ in 0..5 {
-            let _ = b.call(fail).await;
-        }
-        assert_eq!(b.state(), BreakerState::Open);
-        tokio::time::sleep(Duration::from_millis(30)).await;
-
-        // 借出名额后立刻取消，重复 `probes + 1` 次 —— 要比 `probes` 多一次：
-        // 冷却后的**第一次**调用只做 `Open → HalfOpen` 迁移（`breaker.rs:92-102`），
-        // 它**不借名额**，所以 `probes` 次取消只借走 `probes - 1` 个。
-        for _ in 0..(probes + 1) {
-            let hang = || async { std::future::pending::<Result<(), &str>>().await };
-            let _ = tokio::time::timeout(Duration::from_millis(5), b.call(hang)).await;
-        }
-
-        // 名额都还回来了 ⇒ 还能放行探测，且这次成功探测把熔断器关回去。
-        let ok = || async { Ok::<(), &str>(()) };
-        assert!(
-            b.call(ok).await.is_ok(),
-            "被取消的探测没归还名额 ⇒ 永久 ProbesExhausted"
-        );
-        assert_eq!(b.state(), BreakerState::Closed);
-    }
-}
+mod tests;

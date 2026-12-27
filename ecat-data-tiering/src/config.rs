@@ -58,8 +58,10 @@ pub struct TableTieringConfig {
     pub name: String,
     pub time_col: String,
     pub id_col: String,
-    /// 冷数据总保留天数，必须 >= 顶层 `hot_days`。
-    pub retention_days: u32,
+    /// 冷数据总保留天数。当前冷层 sink 只追加、没有过期清理，非 `None` 会被
+    /// `validate` 明确拒绝，避免配置了却不生效的静默假象。
+    #[serde(default)]
+    pub retention_days: Option<u32>,
     pub target: ColdTarget,
     /// 可选的白名单过滤条件（如 `tenant_id = 1`）。
     #[serde(default)]
@@ -147,10 +149,11 @@ impl TieringConfig {
             validate_ident(&table.name)?;
             validate_ident(&table.time_col)?;
             validate_ident(&table.id_col)?;
-            if table.retention_days < self.hot_days {
+            if let Some(days) = table.retention_days {
                 return Err(TieringError::Config(format!(
-                    "table `{}`: retention_days ({}) must be >= hot_days ({})",
-                    table.name, table.retention_days, self.hot_days
+                    "table `{}`: retention_days ({days}) is not supported: cold sinks are \
+                     append-only and have no retention/purge step; remove the field",
+                    table.name
                 )));
             }
         }

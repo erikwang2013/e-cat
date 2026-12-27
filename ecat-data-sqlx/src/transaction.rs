@@ -6,6 +6,7 @@
 //! 独立成文件是因为 `lib.rs` 有 500 行上限（批次 1 计划「已知的 500 行超限」：
 //! 若 `lib.rs` 仍超，把事务 wrapper 移到 `src/transaction.rs`）。
 
+use crate::bind::{bind_mysql, bind_pg, bind_sqlite};
 use crate::cell::{mysql_rows_to_result, pg_rows_to_result, sqlite_rows_to_result};
 use crate::db_err;
 use async_trait::async_trait;
@@ -24,7 +25,7 @@ fn tx_finished() -> RdbmsError {
 /// 自作主张回滚，只返回 [`RdbmsError::Timeout`] 交由调用方判断；**调用方应当回滚
 /// 或直接丢弃本事务，不要在这个事务上继续执行**。
 macro_rules! tx_wrapper {
-    ($name:ident, $db:ty, $rows:ident) => {
+    ($name:ident, $db:ty, $rows:ident, $bind:ident) => {
         pub(crate) struct $name {
             pub(crate) inner: Option<sqlx::Transaction<'static, $db>>,
             pub(crate) dialect: Dialect,
@@ -60,24 +61,7 @@ macro_rules! tx_wrapper {
             ) -> Result<u64, RdbmsError> {
                 run_with_timeout(BackendKind::Rdbms, self.query_timeout, async {
                     let tx = self.inner.as_mut().ok_or_else(tx_finished)?;
-                    let mut q = sqlx::query(sql);
-                    for param in params {
-                        q = match param {
-                            serde_json::Value::String(s) => q.bind(s.as_str()),
-                            serde_json::Value::Number(n) => {
-                                if let Some(i) = n.as_i64() {
-                                    q.bind(i)
-                                } else if let Some(f) = n.as_f64() {
-                                    q.bind(f)
-                                } else {
-                                    q.bind(n.to_string())
-                                }
-                            }
-                            serde_json::Value::Bool(b) => q.bind(*b),
-                            serde_json::Value::Null => q.bind(None::<String>),
-                            _ => q.bind(param.to_string()),
-                        };
-                    }
+                    let q = $bind(sqlx::query(sql), params)?;
                     q.execute(&mut **tx)
                         .await
                         .map(|r| r.rows_affected())
@@ -93,24 +77,7 @@ macro_rules! tx_wrapper {
             ) -> Result<Vec<Row>, RdbmsError> {
                 run_with_timeout(BackendKind::Rdbms, self.query_timeout, async {
                     let tx = self.inner.as_mut().ok_or_else(tx_finished)?;
-                    let mut q = sqlx::query(sql);
-                    for param in params {
-                        q = match param {
-                            serde_json::Value::String(s) => q.bind(s.as_str()),
-                            serde_json::Value::Number(n) => {
-                                if let Some(i) = n.as_i64() {
-                                    q.bind(i)
-                                } else if let Some(f) = n.as_f64() {
-                                    q.bind(f)
-                                } else {
-                                    q.bind(n.to_string())
-                                }
-                            }
-                            serde_json::Value::Bool(b) => q.bind(*b),
-                            serde_json::Value::Null => q.bind(None::<String>),
-                            _ => q.bind(param.to_string()),
-                        };
-                    }
+                    let q = $bind(sqlx::query(sql), params)?;
                     let rows = q.fetch_all(&mut **tx).await.map_err(db_err)?;
                     $rows(rows)
                 })
@@ -138,6 +105,6 @@ macro_rules! tx_wrapper {
     };
 }
 
-tx_wrapper!(PgTx, sqlx::Postgres, pg_rows_to_result);
-tx_wrapper!(MyTx, sqlx::MySql, mysql_rows_to_result);
-tx_wrapper!(SqTx, sqlx::Sqlite, sqlite_rows_to_result);
+tx_wrapper!(PgTx, sqlx::Postgres, pg_rows_to_result, bind_pg);
+tx_wrapper!(MyTx, sqlx::MySql, mysql_rows_to_result, bind_mysql);
+tx_wrapper!(SqTx, sqlx::Sqlite, sqlite_rows_to_result, bind_sqlite);

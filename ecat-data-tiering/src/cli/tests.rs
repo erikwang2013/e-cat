@@ -90,6 +90,7 @@ struct FakeDeps {
     hot: Arc<dyn RdbmsClient>,
     state: ArchiveStateStore,
     sink: Arc<dyn ColdSink>,
+    lock: Option<Arc<dyn ecat_lock::FencedLock>>,
 }
 
 impl CliDeps for FakeDeps {
@@ -103,6 +104,10 @@ impl CliDeps for FakeDeps {
 
     fn sink(&self, _table: &TableTieringConfig) -> Result<Arc<dyn ColdSink>, TieringError> {
         Ok(self.sink.clone())
+    }
+
+    fn lock(&self) -> Option<Arc<dyn ecat_lock::FencedLock>> {
+        self.lock.clone()
     }
 }
 
@@ -130,7 +135,6 @@ fn config() -> CliConfig {
                 "name": "events",
                 "time_col": "ts",
                 "id_col": "id",
-                "retention_days": 365,
                 "target": "clickhouse"
             }]
         }
@@ -212,10 +216,13 @@ fn cli_rejects_unknown_key() {
 async fn cli_run_dispatches_to_archive_job() {
     let config = config();
     let hot = FakeHot::new();
+    let state = fresh_state().await;
+    let lock: Arc<dyn ecat_lock::FencedLock> = Arc::new(state.clone());
     let deps = FakeDeps {
         hot: hot.clone(),
-        state: fresh_state().await,
+        state,
         sink: Arc::new(FakeSink { verify: true }),
+        lock: Some(lock),
     };
     run_with(&config, Command::Run, false, &deps)
         .await
@@ -224,6 +231,26 @@ async fn cli_run_dispatches_to_archive_job() {
         hot.queried.load(Ordering::Relaxed),
         "ArchiveJob must query MySQL partitions"
     );
+}
+
+#[tokio::test]
+async fn cli_run_requires_fenced_lock_unless_dry_run() {
+    let config = config();
+    let deps = FakeDeps {
+        hot: FakeHot::new(),
+        state: fresh_state().await,
+        sink: Arc::new(FakeSink { verify: true }),
+        lock: None,
+    };
+    let err = run_with(&config, Command::Run, false, &deps)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TieringError::State(_)), "{err}");
+    assert!(err.to_string().contains("fenced lock"), "{err}");
+
+    run_with(&config, Command::Run, true, &deps)
+        .await
+        .expect("dry run must not require a lock");
 }
 
 #[tokio::test]
@@ -248,6 +275,7 @@ async fn cli_verify_reports_checksum_mismatch() {
         hot: FakeHot::new(),
         state,
         sink: Arc::new(FakeSink { verify: false }),
+        lock: None,
     };
     let err = run_with(&config, Command::Verify, false, &deps)
         .await
@@ -266,10 +294,12 @@ async fn cli_restore_still_requires_staging() {
         hot: FakeHot::new(),
         state: fresh_state().await,
         sink: Arc::new(FakeSink { verify: true }),
+        lock: None,
     };
     let err = run_with(&config, Command::Restore, false, &deps)
         .await
         .unwrap_err();
+    assert!(err.to_string().contains("library-only"), "got: {err}");
     assert!(err.to_string().contains("staging"), "got: {err}");
     assert!(err.to_string().contains("restore_partition"), "got: {err}");
 }

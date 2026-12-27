@@ -51,9 +51,13 @@ impl JwtAuthLayer {
             return Err(JwtAuthError::WeakKey);
         }
         let secret_bytes = secret.into_bytes();
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+        // jsonwebtoken 9 默认 validate_aud=true：未配置受众时任何带 aud 的
+        // token 都会被拒绝；仅在显式配置 required_audience 时启用校验。
+        validation.validate_aud = false;
         Ok(Self {
             decoding_key: Arc::new(jsonwebtoken::DecodingKey::from_secret(&secret_bytes)),
-            validation: jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256),
+            validation,
             required_claims: vec!["sub".into()],
             header_name: "Authorization".into(),
             required_issuer: None,
@@ -79,6 +83,7 @@ impl JwtAuthLayer {
     /// 默认不校验 aud，保持向后兼容。
     pub fn required_audience(mut self, audience: impl Into<String>) -> Self {
         let audience = audience.into();
+        self.validation.validate_aud = true;
         self.validation.set_audience(&[audience.as_str()]);
         self.required_audience = Some(audience);
         self
@@ -97,6 +102,7 @@ impl<S> Layer<S> for JwtAuthLayer {
         JwtAuthService {
             inner,
             config: Arc::new(self.clone()),
+            pending_error: None,
         }
     }
 }
@@ -105,29 +111,47 @@ impl<S> Layer<S> for JwtAuthLayer {
 pub struct JwtAuthService<S> {
     inner: S,
     config: Arc<JwtAuthLayer>,
+    pending_error: Option<String>,
 }
 
 impl<S, B> Service<Request<B>> for JwtAuthService<S>
 where
     S: Service<Request<B>, Response = Response<axum::body::Body>> + Clone + Send + 'static,
     S::Future: Send + 'static,
-    S::Error: std::error::Error + Send + Sync + 'static,
+    S::Error: std::fmt::Display + Send + 'static,
     B: Send + 'static,
 {
     type Response = Response<axum::body::Body>;
-    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Error = std::convert::Infallible;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx).map_err(|e| Box::new(e) as _)
+        match self.inner.poll_ready(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(e)) => {
+                // Error 必须是 Infallible 才能挂 axum Router；把内层未就绪
+                // 错误记下来，下一次 call 直接返回 500。
+                tracing::error!(error = %e, "jwt auth inner service not ready");
+                self.pending_error = Some(e.to_string());
+                Poll::Ready(Ok(()))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn call(&mut self, req: Request<B>) -> Self::Future {
         let token = extract_bearer(req.headers(), &self.config.header_name);
         let config = Arc::clone(&self.config);
         let mut inner = self.inner.clone();
+        let pending_error = self.pending_error.take();
 
         Box::pin(async move {
+            if pending_error.is_some() {
+                return Ok(error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    r#"{"error":"internal server error"}"#,
+                ));
+            }
             let token = match token {
                 Some(t) => t,
                 None => {
@@ -162,23 +186,40 @@ where
                 }
             };
 
-            // jsonwebtoken 的 set_issuer/set_audience 只在声明存在时校验匹配，
-            // 声明缺失会被静默跳过；required_issuer/audience 语义是"必须存在且匹配"，
-            // 因此这里补存在性检查。
-            if (config.required_issuer.is_some() && !token_data.claims.extra.contains_key("iss"))
-                || (config.required_audience.is_some()
-                    && !token_data.claims.extra.contains_key("aud"))
-            {
-                return Ok(error_response(
-                    StatusCode::UNAUTHORIZED,
-                    r#"{"error":"invalid token"}"#,
-                ));
+            // jsonwebtoken 对非字符串/缺失的 iss/aud 会静默跳过匹配
+            // （NotPresent/FailedToParse），这里显式校验声明类型与取值。
+            if let Some(expected) = &config.required_issuer {
+                let ok = token_data.claims.extra.get("iss").and_then(|v| v.as_str())
+                    == Some(expected.as_str());
+                if !ok {
+                    return Ok(error_response(
+                        StatusCode::UNAUTHORIZED,
+                        r#"{"error":"invalid token"}"#,
+                    ));
+                }
+            }
+            if let Some(expected) = &config.required_audience {
+                let ok = match token_data.claims.extra.get("aud") {
+                    Some(serde_json::Value::String(s)) => s == expected,
+                    Some(serde_json::Value::Array(arr)) => {
+                        arr.iter().any(|v| v.as_str() == Some(expected.as_str()))
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return Ok(error_response(
+                        StatusCode::UNAUTHORIZED,
+                        r#"{"error":"invalid token"}"#,
+                    ));
+                }
             }
 
             for claim in &config.required_claims {
                 let satisfied = match claim.as_str() {
                     "sub" => !token_data.claims.sub.is_empty(),
                     "role" => token_data.claims.role.is_some(),
+                    "exp" => token_data.claims.exp.is_some(),
+                    "iat" => token_data.claims.iat.is_some(),
                     _ => token_data.claims.extra.contains_key(claim),
                 };
                 if !satisfied {
@@ -192,178 +233,19 @@ where
             let claims = token_data.claims;
             let mut req = req;
             req.extensions_mut().insert(claims);
-            inner.call(req).await.map_err(|e| Box::new(e) as _)
+            match inner.call(req).await {
+                Ok(resp) => Ok(resp),
+                Err(e) => {
+                    tracing::error!(error = %e, "jwt auth inner service error");
+                    Ok(error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        r#"{"error":"internal server error"}"#,
+                    ))
+                }
+            }
         })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tower::ServiceExt;
-
-    const SECRET: &str = "0123456789abcdef0123456789abcdef";
-    const ISSUER: &str = "https://issuer.example";
-    const AUDIENCE: &str = "api.example";
-
-    fn make_token(sub: &str, iss: Option<&str>, aud: Option<&str>) -> String {
-        let mut claims = serde_json::json!({ "sub": sub, "exp": 4_102_444_800u64 });
-        if let Some(iss) = iss {
-            claims["iss"] = serde_json::Value::String(iss.into());
-        }
-        if let Some(aud) = aud {
-            claims["aud"] = serde_json::Value::String(aud.into());
-        }
-        jsonwebtoken::encode(
-            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
-            &claims,
-            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
-        )
-        .unwrap()
-    }
-
-    async fn call_layer(layer: JwtAuthLayer, token: &str) -> axum::http::StatusCode {
-        // JwtAuthService 的错误类型是 Box<dyn Error>，axum Router（Infallible）
-        // 无法直接 layer，此处用 Layer::layer 包一个 MethodRouter 做端到端测试。
-        let svc = layer.layer(axum::routing::get(|| async { "ok" }));
-        svc.oneshot(
-            axum::http::Request::builder()
-                .header("Authorization", format!("Bearer {token}"))
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap()
-        .status()
-    }
-
-    /// S4 向后兼容：未配置 required_issuer/audience 时，
-    /// 不带 iss/aud 的 token 必须照常通过。
-    #[tokio::test]
-    async fn default_layer_accepts_token_without_iss_aud() {
-        let layer = JwtAuthLayer::new(SECRET).unwrap();
-        let token = make_token("user-1", None, None);
-        assert_eq!(call_layer(layer, &token).await, StatusCode::OK);
-    }
-
-    /// S4：配置 required_issuer 后，iss 缺失或不匹配即拒绝。
-    #[tokio::test]
-    async fn required_issuer_rejects_missing_and_wrong() {
-        let layer = JwtAuthLayer::new(SECRET).unwrap().required_issuer(ISSUER);
-
-        let ok = make_token("user-1", Some(ISSUER), None);
-        assert_eq!(call_layer(layer.clone(), &ok).await, StatusCode::OK);
-
-        let wrong = make_token("user-1", Some("https://other.example"), None);
-        assert_eq!(
-            call_layer(layer.clone(), &wrong).await,
-            StatusCode::UNAUTHORIZED
-        );
-
-        let missing = make_token("user-1", None, None);
-        assert_eq!(call_layer(layer, &missing).await, StatusCode::UNAUTHORIZED);
-    }
-
-    /// S4：配置 required_audience 后，aud 缺失或不匹配即拒绝。
-    #[tokio::test]
-    async fn required_audience_rejects_missing_and_wrong() {
-        let layer = JwtAuthLayer::new(SECRET)
-            .unwrap()
-            .required_audience(AUDIENCE);
-
-        let ok = make_token("user-1", None, Some(AUDIENCE));
-        assert_eq!(call_layer(layer.clone(), &ok).await, StatusCode::OK);
-
-        let wrong = make_token("user-1", None, Some("other.example"));
-        assert_eq!(
-            call_layer(layer.clone(), &wrong).await,
-            StatusCode::UNAUTHORIZED
-        );
-
-        let missing = make_token("user-1", None, None);
-        assert_eq!(call_layer(layer, &missing).await, StatusCode::UNAUTHORIZED);
-    }
-
-    fn make_token_with_exp(exp: u64) -> String {
-        jsonwebtoken::encode(
-            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
-            &serde_json::json!({ "sub": "user-1", "exp": exp }),
-            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
-        )
-        .unwrap()
-    }
-
-    #[tokio::test]
-    async fn expired_token_is_rejected() {
-        let layer = JwtAuthLayer::new(SECRET).unwrap();
-        let token = make_token_with_exp(1_000_000_000u64); // 2001 年已过期
-        assert_eq!(call_layer(layer, &token).await, StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn token_with_wrong_signature_is_rejected() {
-        let layer = JwtAuthLayer::new(SECRET).unwrap();
-        let token = jsonwebtoken::encode(
-            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
-            &serde_json::json!({ "sub": "user-1", "exp": 4_102_444_800u64 }),
-            &jsonwebtoken::EncodingKey::from_secret(b"another-secret-0123456789abcdef"),
-        )
-        .unwrap();
-        assert_eq!(call_layer(layer, &token).await, StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn missing_required_role_claim_is_forbidden() {
-        let layer = JwtAuthLayer::new(SECRET)
-            .unwrap()
-            .require_claims(&["sub", "role"]);
-        let token = make_token("user-1", None, None); // 无 role 声明
-        assert_eq!(call_layer(layer, &token).await, StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test]
-    async fn custom_header_name_is_used() {
-        let layer = JwtAuthLayer::new(SECRET)
-            .unwrap()
-            .header_name("X-Auth-Token");
-        let token = make_token("user-1", None, None);
-        let svc = layer.layer(axum::routing::get(|| async { "ok" }));
-        let resp = svc
-            .clone()
-            .oneshot(
-                axum::http::Request::builder()
-                    .header("X-Auth-Token", format!("Bearer {token}"))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-
-        // 默认 Authorization 头不带 token → 401
-        let resp = svc
-            .oneshot(
-                axum::http::Request::builder()
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn missing_bearer_token_is_unauthorized() {
-        let layer = JwtAuthLayer::new(SECRET).unwrap();
-        let svc = layer.layer(axum::routing::get(|| async { "ok" }));
-        let resp = svc
-            .oneshot(
-                axum::http::Request::builder()
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    }
-}
+mod tests;

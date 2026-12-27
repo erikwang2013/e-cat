@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ecat_circuit_breaker::{Breaker, BreakerConfig, BreakerState};
 
-use crate::breaker::map_breaker_error;
+use crate::breaker::{is_backend_failure, map_breaker_error};
 use crate::dialect::Dialect;
 use crate::rdbms::{RdbmsClient, RdbmsError, Row, SqlExecutor, Transaction};
 
@@ -46,7 +46,7 @@ impl Endpoint {
 
     async fn execute(&self, sql: &str) -> Result<u64, RdbmsError> {
         self.breaker
-            .call(|| self.client.execute(sql))
+            .call_classified(|| self.client.execute(sql), is_backend_failure)
             .await
             .map_err(map_breaker_error)
     }
@@ -57,14 +57,14 @@ impl Endpoint {
         params: &[serde_json::Value],
     ) -> Result<u64, RdbmsError> {
         self.breaker
-            .call(|| self.client.execute_with(sql, params))
+            .call_classified(|| self.client.execute_with(sql, params), is_backend_failure)
             .await
             .map_err(map_breaker_error)
     }
 
     async fn query(&self, sql: &str) -> Result<Vec<Row>, RdbmsError> {
         self.breaker
-            .call(|| self.client.query(sql))
+            .call_classified(|| self.client.query(sql), is_backend_failure)
             .await
             .map_err(map_breaker_error)
     }
@@ -75,7 +75,7 @@ impl Endpoint {
         params: &[serde_json::Value],
     ) -> Result<Vec<Row>, RdbmsError> {
         self.breaker
-            .call(|| self.client.query_with(sql, params))
+            .call_classified(|| self.client.query_with(sql, params), is_backend_failure)
             .await
             .map_err(map_breaker_error)
     }
@@ -86,7 +86,7 @@ impl Endpoint {
         params: &[serde_json::Value],
     ) -> Result<Vec<Row>, RdbmsError> {
         self.breaker
-            .call(|| self.client.query_write(sql, params))
+            .call_classified(|| self.client.query_write(sql, params), is_backend_failure)
             .await
             .map_err(map_breaker_error)
     }
@@ -98,7 +98,10 @@ impl Endpoint {
         second: &str,
     ) -> Result<Vec<Row>, RdbmsError> {
         self.breaker
-            .call(|| self.client.execute_then_query(first, first_params, second))
+            .call_classified(
+                || self.client.execute_then_query(first, first_params, second),
+                is_backend_failure,
+            )
             .await
             .map_err(map_breaker_error)
     }
@@ -244,6 +247,11 @@ impl SqlExecutor for RdbmsRouting {
     fn dialect(&self) -> Dialect {
         self.primary.dialect()
     }
+
+    /// 批量写/迁移的事务走主库（不经熔断，与 `RdbmsClient::transaction` 一致）。
+    async fn begin_transaction(&self) -> Result<Option<Transaction>, RdbmsError> {
+        self.primary.client.transaction().await.map(Some)
+    }
 }
 
 #[async_trait]
@@ -319,6 +327,11 @@ impl SqlExecutor for PrimaryOnly<'_> {
 
     fn dialect(&self) -> Dialect {
         self.router.primary.dialect()
+    }
+
+    /// 与路由一致：事务走主库客户端。
+    async fn begin_transaction(&self) -> Result<Option<Transaction>, RdbmsError> {
+        self.router.primary.client.transaction().await.map(Some)
     }
 }
 

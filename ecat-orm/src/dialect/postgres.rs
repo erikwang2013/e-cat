@@ -18,6 +18,18 @@ impl DialectSpec for PostgresSpec {
         format!("${index}")
     }
 
+    fn cast_placeholder(&self, ph: String, ty: ColType) -> String {
+        match ty {
+            // 字符串以 TEXT OID 绑定；时间/日期列需要显式转成列类型，
+            // 否则 PG 报 "column is of type timestamp ... but expression is of type text"。
+            ColType::Timestamp => format!("{ph}::timestamptz"),
+            ColType::Date => format!("{ph}::date"),
+            // ORM 的字节是 base64 文本；bytea 列需要先解码。
+            ColType::Bytes => format!("decode({ph}, 'base64')"),
+            _ => ph,
+        }
+    }
+
     fn limit_clause(&self, limit: Option<u64>, offset: u64, _has_order: bool) -> Limit {
         Limit {
             prefix: String::new(),
@@ -31,7 +43,14 @@ impl DialectSpec for PostgresSpec {
         }
     }
 
-    fn insert_plan(&self, table: &str, cols: &[String], pk: &str, _n_params: usize) -> InsertPlan {
+    fn insert_plan(
+        &self,
+        table: &str,
+        cols: &[String],
+        types: &[ColType],
+        pk: &str,
+        _n_params: usize,
+    ) -> InsertPlan {
         // PG 原生支持 RETURNING —— 一步式，无 MySQL 的连接作用域问题。
         InsertPlan::Single {
             sql: format!(
@@ -42,7 +61,7 @@ impl DialectSpec for PostgresSpec {
                     .collect::<Vec<_>>()
                     .join(", "),
                 (1..=cols.len())
-                    .map(|i| self.placeholder(i))
+                    .map(|i| self.placeholder_typed(i, types.get(i - 1).copied()))
                     .collect::<Vec<_>>()
                     .join(", "),
                 self.quote(pk)
@@ -50,7 +69,14 @@ impl DialectSpec for PostgresSpec {
         }
     }
 
-    fn upsert(&self, table: &str, cols: &[String], pk: &str, _n_params: usize) -> String {
+    fn upsert(
+        &self,
+        table: &str,
+        cols: &[String],
+        types: &[ColType],
+        pk: &str,
+        _n_params: usize,
+    ) -> String {
         let assigns = cols
             .iter()
             .filter(|c| c.as_str() != pk)
@@ -75,7 +101,7 @@ impl DialectSpec for PostgresSpec {
                 .collect::<Vec<_>>()
                 .join(", "),
             (1..=cols.len())
-                .map(|i| self.placeholder(i))
+                .map(|i| self.placeholder_typed(i, types.get(i - 1).copied()))
                 .collect::<Vec<_>>()
                 .join(", "),
             self.quote(pk)
@@ -90,9 +116,10 @@ impl DialectSpec for PostgresSpec {
         pk: &str,
         set_cols: &[String],
         where_extra: &[String],
+        types: &[ColType],
         n_rows: usize,
     ) -> String {
-        super::update_many_from_values(self, table, pk, set_cols, where_extra, n_rows)
+        super::update_many_from_values(self, table, pk, set_cols, where_extra, types, n_rows)
     }
 
     fn bool_literal(&self, b: bool) -> String {
@@ -180,7 +207,7 @@ mod tests {
 
     #[test]
     fn placeholders_are_sequential_in_insert() {
-        let plan = s().insert_plan("users", &["a".into(), "b".into()], "id", 2);
+        let plan = s().insert_plan("users", &["a".into(), "b".into()], &[], "id", 2);
         match plan {
             InsertPlan::Single { sql } => {
                 assert_eq!(
@@ -196,7 +223,7 @@ mod tests {
     /// 每行重新从 `$1` 开始会让第二行绑到第一行的值上（静默错值）。
     #[test]
     fn update_many_numbers_placeholders_across_rows() {
-        let sql = s().update_many_stmt("docs", "id", &["name".into()], &[], 2);
+        let sql = s().update_many_stmt("docs", "id", &["name".into()], &[], &[], 2);
         assert_eq!(
             sql,
             "UPDATE \"docs\" SET \"name\" = v.\"name\" FROM (VALUES ($1, $2), ($3, $4)) \
@@ -206,7 +233,7 @@ mod tests {
 
     #[test]
     fn upsert_uses_on_conflict() {
-        let sql = s().upsert("users", &["id".into(), "name".into()], "id", 2);
+        let sql = s().upsert("users", &["id".into(), "name".into()], &[], "id", 2);
         assert!(sql.contains("ON CONFLICT (\"id\")"), "got: {sql}");
         assert!(
             sql.contains("DO UPDATE SET \"name\" = excluded.\"name\""),
@@ -216,7 +243,7 @@ mod tests {
 
     #[test]
     fn upsert_never_assigns_the_pk() {
-        let sql = s().upsert("users", &["id".into(), "name".into()], "id", 2);
+        let sql = s().upsert("users", &["id".into(), "name".into()], &[], "id", 2);
         assert!(!sql.contains("\"id\" = excluded"), "主键不该被更新: {sql}");
     }
 
@@ -224,7 +251,7 @@ mod tests {
     /// 真库语法错误）。空集语义是「已存在就什么都不做」→ `DO NOTHING`。
     #[test]
     fn upsert_with_only_the_pk_column_does_nothing() {
-        let sql = s().upsert("users", &["id".into()], "id", 1);
+        let sql = s().upsert("users", &["id".into()], &[], "id", 1);
         assert_eq!(
             sql,
             "INSERT INTO \"users\" (\"id\") VALUES ($1) ON CONFLICT (\"id\") DO NOTHING"
@@ -259,5 +286,45 @@ mod tests {
     #[test]
     fn max_params_is_the_pg_limit() {
         assert_eq!(s().max_params_per_stmt(), 65535);
+    }
+
+    /// PG 拒绝把 TEXT 参数塞进 timestamptz/date/bytea：占位符必须按列类型包转换。
+    #[test]
+    fn typed_placeholders_cast_timestamp_date_and_bytes() {
+        let cols: Vec<String> = ["id", "ts", "day", "blob"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let types = [
+            ColType::I64,
+            ColType::Timestamp,
+            ColType::Date,
+            ColType::Bytes,
+        ];
+        match s().insert_plan("events", &cols, &types, "id", 4) {
+            InsertPlan::Single { sql } => assert_eq!(
+                sql,
+                "INSERT INTO \"events\" (\"id\", \"ts\", \"day\", \"blob\") \
+                 VALUES ($1, $2::timestamptz, $3::date, decode($4, 'base64')) RETURNING \"id\""
+            ),
+            other => panic!("PG 应走一步式 RETURNING，得到 {other:?}"),
+        }
+        let up = s().upsert("events", &cols, &types, "id", 4);
+        assert!(
+            up.contains("VALUES ($1, $2::timestamptz, $3::date, decode($4, 'base64'))"),
+            "got: {up}"
+        );
+        let upd = s().update_many_stmt(
+            "events",
+            "id",
+            &["ts".into(), "blob".into()],
+            &[],
+            &[ColType::I64, ColType::Timestamp, ColType::Bytes],
+            1,
+        );
+        assert!(
+            upd.contains("($1, $2::timestamptz, decode($3, 'base64'))"),
+            "got: {upd}"
+        );
     }
 }

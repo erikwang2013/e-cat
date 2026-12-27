@@ -2,8 +2,9 @@
 //! InfluxDB 2.x client (line protocol writer + Flux query).
 //!
 //! Measurement、tag key/value、field key 按 line protocol 转义（`,`、` `、
-//! `=`、`\`）；字符串 field 值只需转义 `"` 和 `\`（引号内的逗号与空格
-//! 合法）。tag/field 输出按 key 排序，保证行协议确定性。
+//! `=`、`\`），并转义 `\n`/`\r` 防止行注入；字符串 field 值转义 `"`、`\`
+//! 与 `\n`/`\r`（引号内的逗号与空格合法）。tag/field 输出按 key 排序，
+//! 保证行协议确定性。
 
 use async_trait::async_trait;
 use ecat_circuit_breaker::{Breaker, BreakerConfig};
@@ -23,7 +24,7 @@ mod metrics;
 #[cfg(feature = "metrics")]
 pub use metrics::register_outbound_metrics;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct InfluxConfig {
     pub base_url: String,
     pub org: String,
@@ -52,6 +53,21 @@ pub struct InfluxConfig {
     /// —— 默认无上限意味着并发无背压。上限由本 crate 的信号量实现，不是 reqwest 的旋钮。
     #[serde(default)]
     pub max_concurrency: Option<usize>,
+}
+
+impl std::fmt::Debug for InfluxConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InfluxConfig")
+            .field("base_url", &self.base_url)
+            .field("org", &self.org)
+            .field("bucket", &self.bucket)
+            .field("token", &"***")
+            .field("tls", &self.tls)
+            .field("query_timeout_secs", &self.query_timeout_secs)
+            .field("breaker", &self.breaker)
+            .field("max_concurrency", &self.max_concurrency)
+            .finish()
+    }
 }
 
 pub struct InfluxClient {
@@ -170,7 +186,8 @@ fn query_timeout(secs: Option<u64>) -> Option<Duration> {
 
 /// Escape a measurement, tag key/value or field key per InfluxDB line
 /// protocol: backslash, comma, space and `=` must be escaped in these
-/// unquoted parts of a line.
+/// unquoted parts of a line. Newlines/CR are also escaped so a value can
+/// never inject an extra line into the batch.
 fn escape_line_part(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -179,6 +196,8 @@ fn escape_line_part(s: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
             _ => out.push(c),
         }
     }
@@ -187,7 +206,8 @@ fn escape_line_part(s: &str) -> String {
 
 /// Escape a string field value per InfluxDB line protocol: only backslash
 /// and double quote are required inside the quoted value; comma and space
-/// are legal verbatim there.
+/// are legal verbatim there. Newlines/CR are escaped so a value can never
+/// inject an extra line into the batch.
 fn escape_field_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -196,6 +216,8 @@ fn escape_field_string(s: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
             _ => out.push(c),
         }
     }
@@ -283,6 +305,8 @@ impl TsdbClient for InfluxClient {
                 .post(&self.query_url)
                 .header("Authorization", format!("Token {}", self.token))
                 .header("Content-Type", "application/vnd.flux")
+                // 不带 Accept 时真实 InfluxDB 返回 CSV；这里要 JSON 解析。
+                .header("Accept", "application/json")
                 .query(&[("org", &self.org)])
                 .body(query.to_string())
                 .send()

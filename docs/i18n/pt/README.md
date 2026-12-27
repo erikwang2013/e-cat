@@ -5,7 +5,7 @@
 
 Nome chinês do Ecat: 一只猫
 
-**一只猫** ("um gato") é um framework de microsserviços Rust comparável ao [go-kratos/kratos](https://github.com/go-kratos/kratos) v3 (v10.0.0 · 75 crates).
+**一只猫** ("um gato") é um framework de microsserviços Rust comparável ao [go-kratos/kratos](https://github.com/go-kratos/kratos) v3 (v10.0.0 · 74 crates).
 
 Oferece uma experiência de desenvolvimento API-first, arquitetura de componentes plugáveis, abstração unificada de middleware HTTP/gRPC e um conjunto completo de ferramentas CLI. Permite que desenvolvedores familiarizados com Kratos comecem sem atrito, aproveitando ao mesmo tempo a segurança de tipos, as abstrações de custo zero e o desempenho extremo do Rust.
 
@@ -326,7 +326,6 @@ e-cat/
 ├── ecat-protos/                # Definições Protobuf
 ├── ecat-errors/                # Sistema de códigos de erro
 ├── ecat-metadata/              # Propagação de metadados
-├── ecat-encoding/              # Abstração de serialização
 ├── ecat-logging/               # Integração tracing
 ├── ecat-registry/              # Registro e descoberta de serviços
 ├── ecat-config/                # Gerenciamento de configuração

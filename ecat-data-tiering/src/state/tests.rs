@@ -1,9 +1,11 @@
 // Copyright (c) 2026 erik <erik@erik.xyz> — https://erik.xyz
 //! 状态表与状态机：SQLite 内存库上的回环、幂等 upsert 与迁移拒绝。
 use std::sync::Arc;
+use std::time::Duration as StdDuration;
 
 use ecat_data::{Dialect, RdbmsError, Row, SqlExecutor};
 use ecat_data_sqlx::{PoolParams, SqlxClient};
+use ecat_lock::{DistributedLock, FencedLock};
 use time::{Duration, OffsetDateTime};
 
 use super::{ArchiveJobState, ArchivePhase, ArchiveStateStore};
@@ -239,4 +241,116 @@ async fn state_latest_updated_at_returns_max_for_table() {
         store.latest_updated_at("other").await.unwrap(),
         Some(other.updated_at)
     );
+}
+
+#[tokio::test]
+async fn state_seed_inserts_only_missing_rows() {
+    let store = fresh_store().await;
+    let mut s = job(ArchivePhase::Pending);
+    s.checksum = Some("first".into());
+    assert!(store.seed(&s).await.unwrap());
+    assert!(!store.seed(&s).await.unwrap(), "同主键重复播种不得插入");
+    let count = store
+        .db
+        .query("SELECT COUNT(*) AS n FROM tier_archive_jobs")
+        .await
+        .unwrap();
+    assert_eq!(count[0].get("n"), Some(&serde_json::json!(1)));
+
+    store
+        .advance("events", "2026_01", 3, ArchivePhase::Copied, Some("sum"))
+        .await
+        .unwrap();
+    store
+        .advance("events", "2026_01", 3, ArchivePhase::Verified, None)
+        .await
+        .unwrap();
+    let mut stale = job(ArchivePhase::Pending);
+    stale.checksum = Some("stale".into());
+    assert!(!store.seed(&stale).await.unwrap());
+    let loaded = store.load("events", "2026_01", 3).await.unwrap().unwrap();
+    assert_eq!(
+        loaded.phase,
+        ArchivePhase::Verified,
+        "seed 不得覆盖后续阶段"
+    );
+    assert_eq!(loaded.checksum.as_deref(), Some("sum"));
+}
+
+#[tokio::test]
+async fn state_lock_acquire_fence_renew_and_release() {
+    let store = fresh_store().await;
+    let ttl = StdDuration::from_secs(30);
+    let guard = store
+        .acquire_fenced("archive", ttl)
+        .await
+        .unwrap()
+        .expect("free lock");
+    assert_eq!(guard.fence, 1);
+
+    // 持有期间竞争者拿不到，且失败尝试也会推进 fence。
+    assert!(
+        store
+            .acquire_fenced("archive", ttl)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!store.validate_fence("archive", guard.fence).await.unwrap());
+    assert!(
+        store
+            .validate_fence("archive", guard.fence + 1)
+            .await
+            .unwrap()
+    );
+
+    store.renew("archive", &guard.token, ttl).await.unwrap();
+    assert!(store.renew("archive", "wrong-token", ttl).await.is_err());
+    assert!(store.release("archive", "wrong-token").await.is_err());
+    store.release("archive", &guard.token).await.unwrap();
+
+    let again = store
+        .acquire_fenced("archive", ttl)
+        .await
+        .unwrap()
+        .expect("released lock");
+    assert_eq!(again.fence, 3, "release 后重新获取仍单调递增");
+    assert_ne!(again.token, guard.token);
+}
+
+#[tokio::test]
+async fn state_lock_expires_and_plain_acquire_delegates() {
+    let store = fresh_store().await;
+    let first = store
+        .acquire_fenced("expired", StdDuration::ZERO)
+        .await
+        .unwrap()
+        .expect("zero ttl still acquirable");
+    assert!(
+        store
+            .renew("expired", &first.token, StdDuration::from_secs(30))
+            .await
+            .is_err(),
+        "已过期租约不得续租"
+    );
+    let second = store
+        .acquire_fenced("expired", StdDuration::from_secs(30))
+        .await
+        .unwrap()
+        .expect("expired lease is reacquirable");
+    assert_eq!(second.fence, first.fence + 1);
+
+    let token = store
+        .acquire("plain", StdDuration::from_secs(30))
+        .await
+        .unwrap()
+        .expect("plain acquire");
+    assert!(
+        store
+            .acquire("plain", StdDuration::from_secs(30))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store.release("plain", &token).await.unwrap();
 }

@@ -269,6 +269,41 @@ async fn definition_and_params_validation() {
 }
 
 #[tokio::test]
+async fn self_closing_configuration_is_accepted_and_expanded_for_params() {
+    let mock = Arc::new(Mock::default());
+    let url = serve(
+        Router::new()
+            .fallback(mock_handler)
+            .with_state(mock.clone()),
+    )
+    .await;
+    let client = client(&url);
+
+    client
+        .create(&spec(json!("<configuration/>"), Value::Null))
+        .await
+        .expect("空 <configuration/> 且无参数应允许提交");
+    assert_eq!(
+        mock.submit_body.lock().unwrap().as_deref(),
+        Some("<configuration/>")
+    );
+
+    client
+        .create(&spec(
+            json!("<configuration xmlns=\"x\"/>"),
+            json!({"k": "v"}),
+        ))
+        .await
+        .expect("带参数的 <configuration/> 应展开注入");
+    assert_eq!(
+        mock.submit_body.lock().unwrap().as_deref(),
+        Some(
+            "<configuration xmlns=\"x\"><property><name>k</name><value>v</value></property></configuration>"
+        )
+    );
+}
+
+#[tokio::test]
 async fn non_2xx_maps_to_http_error() {
     let mock = Arc::new(Mock::default());
     mock.fail_status.store(500, Ordering::SeqCst);

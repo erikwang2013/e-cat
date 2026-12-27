@@ -118,6 +118,63 @@ async fn put_accepts_direct_201() {
         .unwrap();
 }
 
+/// 201 也可能只是 NameNode 的「待续传」应答：JSON body 带 Location 时必须
+/// 继续把数据 PUT 到 datanode，不能直接当成写入完成。
+#[tokio::test]
+async fn put_follows_location_in_created_json_body() {
+    #[derive(Clone)]
+    struct CreatedMock {
+        base: String,
+        seen: Arc<StdMutex<PutSeen>>,
+    }
+    async fn created(State(mock): State<CreatedMock>, body: Bytes) -> Response {
+        let mut seen = mock.seen.lock().unwrap();
+        seen.hops += 1;
+        if body.is_empty() {
+            let body = format!(r#"{{"Location":"{}/datanode/create/201"}}"#, mock.base);
+            Response::builder()
+                .status(StatusCode::CREATED)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        } else {
+            seen.second_body = Some(body.to_vec());
+            StatusCode::CREATED.into_response()
+        }
+    }
+
+    let (listener, base) = bind().await;
+    let seen = Arc::new(StdMutex::new(PutSeen::default()));
+    let mock = CreatedMock {
+        base: base.clone(),
+        seen: Arc::clone(&seen),
+    };
+    serve(listener, Router::new().fallback(created).with_state(mock));
+
+    let client = HadoopClient::new(&base, "ecat");
+    StorageClient::put(&client, "bucket", "key", b"payload")
+        .await
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.hops, 2, "201 + Location 仍须第二跳");
+    assert_eq!(seen.second_body.as_deref(), Some(&b"payload"[..]));
+}
+
+#[tokio::test]
+async fn reqwest_errors_do_not_leak_delegation_token() {
+    let cfg: HadoopConfig = serde_json::from_str(
+        r#"{"base_url":"http://127.0.0.1:1","user_name":"ecat","delegation_token":"SECRETTOKEN"}"#,
+    )
+    .unwrap();
+    let client = HadoopClient::from_config(cfg).unwrap();
+    let err = StorageClient::get(&client, "bucket", "key")
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("hadoop get"), "got: {err}");
+    assert!(!err.message.contains("SECRETTOKEN"), "token leaked: {err}");
+    assert!(!err.message.contains("delegation="), "URL leaked: {err}");
+}
+
 // ── OPEN：307 后读 Location 的 bytes ─────────────────────────
 
 #[derive(Clone)]

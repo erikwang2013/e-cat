@@ -292,16 +292,23 @@ impl ShardMigrator {
         }))
     }
 
-    async fn save_job(&self, mv: &ShardMove, job: &JobState) -> Result<(), ShardError> {
+    async fn save_job(
+        &self,
+        mv: &ShardMove,
+        job: &JobState,
+        expected: Phase,
+    ) -> Result<(), ShardError> {
         let dialect = self.state_dialect()?;
         let sql = format!(
-            "UPDATE {JOB_TABLE} SET phase = {}, cursor = {}, rows_moved = {}, checksum = {}, updated_at = {} WHERE move_id = {}",
+            "UPDATE {JOB_TABLE} SET phase = {}, cursor = {}, rows_moved = {}, checksum = {}, updated_at = {} \
+             WHERE move_id = {} AND phase = {}",
             placeholder(dialect, 1),
             placeholder(dialect, 2),
             placeholder(dialect, 3),
             placeholder(dialect, 4),
             placeholder(dialect, 5),
             placeholder(dialect, 6),
+            placeholder(dialect, 7),
         );
         let cursor = job.cursor.clone().map(Value::String).unwrap_or(Value::Null);
         let rows = i64::try_from(job.rows)
@@ -313,8 +320,49 @@ impl ShardMigrator {
             Value::String(job.checksum.to_string()),
             Value::String(now_rfc3339()?),
             Value::String(move_id(mv)),
+            Value::String(expected.as_str().into()),
         ];
-        self.state.execute_with(&sql, &params).await?;
+        let affected = self.state.execute_with(&sql, &params).await?;
+        if affected != 1 {
+            return Err(ShardError::Config(format!(
+                "migration job for {} {}→{} changed phase concurrently (expected `{}`)",
+                mv.table,
+                mv.from,
+                mv.to,
+                expected.as_str()
+            )));
+        }
+        Ok(())
+    }
+
+    /// 条件阶段迁移：只有当前阶段等于 `expected` 才更新；否则报错而不是覆盖。
+    async fn transition_job(
+        &self,
+        id: &str,
+        expected: Phase,
+        next: Phase,
+    ) -> Result<(), ShardError> {
+        let dialect = self.state_dialect()?;
+        let sql = format!(
+            "UPDATE {JOB_TABLE} SET phase = {}, updated_at = {} WHERE move_id = {} AND phase = {}",
+            placeholder(dialect, 1),
+            placeholder(dialect, 2),
+            placeholder(dialect, 3),
+            placeholder(dialect, 4),
+        );
+        let params = [
+            Value::String(next.as_str().into()),
+            Value::String(now_rfc3339()?),
+            Value::String(id.to_owned()),
+            Value::String(expected.as_str().into()),
+        ];
+        let affected = self.state.execute_with(&sql, &params).await?;
+        if affected != 1 {
+            return Err(ShardError::Config(format!(
+                "migration job `{id}` changed phase concurrently (expected `{}`)",
+                expected.as_str()
+            )));
+        }
         Ok(())
     }
 

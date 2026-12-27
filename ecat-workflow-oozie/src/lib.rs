@@ -262,10 +262,11 @@ fn definition_xml(definition: &Value) -> Result<String, WorkflowError> {
     }
 }
 
-/// 在 `</configuration>` 前注入 `<property>`；params 为 null 时原样返回。
+/// 在 `</configuration>` 前注入 `<property>`；params 为空时原样返回。
 ///
 /// 用 quick-xml 走完整个文档：既能拿到闭合标签的精确字节位置，
 /// 也顺带校验 XML（损坏 -> Parse）。没有 `<configuration>` -> Config。
+/// 自闭合 `<configuration/>` 无参数时合法；有参数时展开后注入。
 fn inject_params(xml: &str, params: &Value) -> Result<String, WorkflowError> {
     let properties = match params {
         Value::Null => Vec::new(),
@@ -291,19 +292,28 @@ fn inject_params(xml: &str, params: &Value) -> Result<String, WorkflowError> {
     };
     let mut reader = Reader::from_str(xml);
     let mut close_at = None;
+    let mut empty_config = None;
+    let mut saw_configuration = false;
     loop {
         match reader.read_event() {
-            Ok(Event::End(end)) if close_at.is_none() => {
-                if end.name().as_ref() == b"configuration" {
-                    close_at = Some(reader.buffer_position() as usize);
-                }
+            Ok(Event::End(end))
+                if !saw_configuration && end.name().as_ref() == b"configuration" =>
+            {
+                saw_configuration = true;
+                close_at = Some(reader.buffer_position() as usize);
             }
             Ok(Event::Empty(empty))
-                if close_at.is_none() && empty.name().as_ref() == b"configuration" =>
+                if !saw_configuration && empty.name().as_ref() == b"configuration" =>
             {
-                return Err(WorkflowError::Config(
-                    "oozie: empty <configuration/> has nowhere to inject params".into(),
-                ));
+                saw_configuration = true;
+                let end_hint = reader.buffer_position() as usize;
+                let start = xml[..end_hint].rfind('<').ok_or_else(|| {
+                    WorkflowError::Parse("oozie: cannot locate empty <configuration/>".into())
+                })?;
+                let slash = xml[start..end_hint].rfind("/>").ok_or_else(|| {
+                    WorkflowError::Parse("oozie: cannot locate empty <configuration/>".into())
+                })?;
+                empty_config = Some((start, start + slash + 2));
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
@@ -315,18 +325,36 @@ fn inject_params(xml: &str, params: &Value) -> Result<String, WorkflowError> {
             }
         }
     }
-    let close_at = close_at.ok_or_else(|| {
-        WorkflowError::Config("oozie: definition XML has no <configuration> element".into())
+    if !saw_configuration {
+        return Err(WorkflowError::Config(
+            "oozie: definition XML has no <configuration> element".into(),
+        ));
+    }
+    if properties.is_empty() {
+        return Ok(xml.to_string());
+    }
+    let properties = properties.concat();
+    if let Some(close_at) = close_at {
+        // End 事件后 buffer_position 指向闭合标签 `>` 之后；往前找它的 `<`。
+        let open_at = xml[..close_at]
+            .rfind('<')
+            .ok_or_else(|| WorkflowError::Parse("oozie: cannot locate </configuration>".into()))?;
+        return Ok(format!(
+            "{}{}{}",
+            &xml[..open_at],
+            properties,
+            &xml[open_at..]
+        ));
+    }
+    let (start, end) = empty_config.expect("saw_configuration means End or Empty");
+    let tag = &xml[start..end];
+    let slash = tag.rfind("/>").ok_or_else(|| {
+        WorkflowError::Parse("oozie: cannot locate empty <configuration/>".into())
     })?;
-    // End 事件后 buffer_position 指向闭合标签 `>` 之后；往前找它的 `<`。
-    let open_at = xml[..close_at]
-        .rfind('<')
-        .ok_or_else(|| WorkflowError::Parse("oozie: cannot locate </configuration>".into()))?;
+    let opening = tag[..slash].trim_end();
     Ok(format!(
-        "{}{}{}",
-        &xml[..open_at],
-        properties.concat(),
-        &xml[open_at..]
+        "{opening}>{properties}</configuration>{}",
+        &xml[end..]
     ))
 }
 

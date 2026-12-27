@@ -394,10 +394,14 @@ impl SqlExecutor for ClickhouseClient {
                 .send()
                 .await
                 .map_err(|e| RdbmsError::Database(format!("ch query: {e}")))?;
+            let status = resp.status();
             let text = resp
                 .text()
                 .await
                 .map_err(|e| RdbmsError::Database(format!("ch read: {e}")))?;
+            if !status.is_success() {
+                return Err(RdbmsError::Database(text));
+            }
             let mut rows = Vec::new();
             for line in text.lines() {
                 if line.trim().is_empty() {

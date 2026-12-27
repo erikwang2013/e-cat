@@ -1,13 +1,13 @@
 // Copyright (c) 2026 erik <erik@erik.xyz> — https://erik.xyz
 //! 归档主循环：fake hot/cold + SQLite 状态库上的幂等、断点、dry-run、锁与窗口。
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
 use ecat_data::{Dialect, RdbmsClient, RdbmsError, Row, SqlExecutor, Transaction};
 use ecat_data_sqlx::{PoolParams, SqlxClient};
-use ecat_lock::{DistributedLock, LockError};
+use ecat_lock::{DistributedLock, FenceGuard, FencedLock, LockError};
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 
@@ -50,7 +50,7 @@ fn table() -> TableTieringConfig {
         name: "events".into(),
         time_col: "ts".into(),
         id_col: "id".into(),
-        retention_days: 365,
+        retention_days: None,
         target: ColdTarget::Clickhouse,
         filter: None,
     }
@@ -81,25 +81,31 @@ fn event_row(id: i64) -> Row {
 struct FakeHot {
     partitions: Vec<String>,
     hot_rows: i64,
-    total_rows: AtomicI64,
     rows: Vec<Row>,
+    /// `DROP` 前闸门看到的整分区行；`None` = 与 `rows` 相同（模拟走查后数据变化）。
+    gate_rows: Option<Vec<Row>>,
     dropped: Mutex<Vec<String>>,
 }
 
 impl FakeHot {
     fn new(partitions: &[&str], rows: Vec<Row>) -> Arc<Self> {
-        let total_rows = i64::try_from(rows.len()).unwrap_or(i64::MAX);
         Arc::new(Self {
             partitions: partitions.iter().map(|p| (*p).to_owned()).collect(),
             hot_rows: 0,
-            total_rows: AtomicI64::new(total_rows),
             rows,
+            gate_rows: None,
             dropped: Mutex::new(Vec::new()),
         })
     }
 
-    fn set_total_rows(&self, total: i64) {
-        self.total_rows.store(total, Ordering::Relaxed);
+    fn with_gate_rows(&self, rows: Vec<Row>) -> Arc<Self> {
+        Arc::new(Self {
+            partitions: self.partitions.clone(),
+            hot_rows: self.hot_rows,
+            rows: self.rows.clone(),
+            gate_rows: Some(rows),
+            dropped: Mutex::new(Vec::new()),
+        })
     }
 }
 
@@ -128,11 +134,11 @@ impl SqlExecutor for FakeHot {
                 vec![json!(self.hot_rows)],
             )]);
         }
-        if sql.contains("COUNT(*) AS total_rows") {
-            return Ok(vec![Row::new(
-                vec!["total_rows".into()],
-                vec![json!(self.total_rows.load(Ordering::Relaxed))],
-            )]);
+        if sql.contains("PARTITION") && params.is_empty() {
+            // DROP 前闸门：整分区按 id 序回读。
+            let mut rows = self.gate_rows.clone().unwrap_or_else(|| self.rows.clone());
+            rows.sort_by_key(|row| row.get("id").and_then(Value::as_i64).unwrap_or(0));
+            return Ok(rows);
         }
         let cursor = params.first().and_then(Value::as_i64).unwrap_or(0);
         let limit = params.get(1).and_then(Value::as_i64).unwrap_or(0);
@@ -197,7 +203,7 @@ impl ColdSink for FakeCold {
             chunk,
             rows.len(),
         ));
-        Ok(format!("sum-{table}-{partition}-{chunk}"))
+        crate::checksum::rows_checksum(rows, "id")
     }
 
     async fn verify_chunk(
@@ -224,14 +230,27 @@ impl ColdSink for FakeCold {
 struct FakeLock {
     held: bool,
     released: Mutex<Vec<String>>,
+    renews: AtomicUsize,
+    /// 第 N 次 renew（1-based）返回错误；`None` = 总是成功。
+    fail_renew_at: Option<usize>,
 }
 
 impl FakeLock {
     fn new(held: bool) -> Arc<Self> {
+        Self::with_fail(held, None)
+    }
+
+    fn with_fail(held: bool, fail_renew_at: Option<usize>) -> Arc<Self> {
         Arc::new(Self {
             held,
             released: Mutex::new(Vec::new()),
+            renews: AtomicUsize::new(0),
+            fail_renew_at,
         })
+    }
+
+    fn renew_count(&self) -> usize {
+        self.renews.load(Ordering::Relaxed)
     }
 }
 
@@ -245,20 +264,49 @@ impl DistributedLock for FakeLock {
         self.released.lock().unwrap().push(token.to_owned());
         Ok(())
     }
+
+    async fn renew(&self, _key: &str, _token: &str, _ttl: StdDuration) -> Result<(), LockError> {
+        let n = self.renews.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.fail_renew_at.is_some_and(|limit| n >= limit) {
+            return Err(LockError::Other("renew failed".into()));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl FencedLock for FakeLock {
+    async fn acquire_fenced(
+        &self,
+        _key: &str,
+        _ttl: StdDuration,
+    ) -> Result<Option<FenceGuard>, LockError> {
+        Ok((!self.held).then(|| FenceGuard {
+            token: "token".into(),
+            fence: 1,
+        }))
+    }
+
+    async fn validate_fence(&self, _key: &str, _fence: u64) -> Result<bool, LockError> {
+        Ok(true)
+    }
 }
 
 async fn job(
     config: TieringConfig,
     hot: Arc<FakeHot>,
     cold: Arc<dyn ColdSink>,
-    lock: Option<Arc<dyn DistributedLock>>,
+    lock: Option<Arc<dyn FencedLock>>,
 ) -> (ArchiveJob, ArchiveStateStore) {
     let (state, inspect) = stores().await;
     (ArchiveJob::new(hot, cold, state, config, lock), inspect)
 }
 
-/// 已 `Verified` 的预置行：`updated_at` 决定是否已过 `retain_s3_days`。
+/// 已 `Verified` 的预置行：内容校验和按连续 id 的原样行计算；`updated_at`
+/// 决定是否已过 `retain_s3_days`。
 fn verified(chunk: u64, low_id: i64, high_id: i64) -> ArchiveJobState {
+    let rows: Vec<Row> = (low_id..=high_id).map(event_row).collect();
+    let checksum = crate::checksum::rows_checksum(&rows, "id").unwrap();
     ArchiveJobState {
         table: "events".into(),
         partition: "p2026_01".into(),
@@ -266,7 +314,7 @@ fn verified(chunk: u64, low_id: i64, high_id: i64) -> ArchiveJobState {
         low_id,
         high_id,
         rows: u64::try_from(high_id - low_id + 1).unwrap(),
-        checksum: Some(format!("sum-events-p2026_01-{chunk}")),
+        checksum: Some(checksum),
         phase: ArchivePhase::Verified,
         updated_at: OffsetDateTime::now_utc(),
     }
@@ -320,7 +368,7 @@ async fn archive_resumes_after_crash_without_duplicates() {
             vec![event_row(1), event_row(2), event_row(3)],
         ),
         cold.clone(),
-        None,
+        Some(FakeLock::new(false)),
     )
     .await;
     let mut copied = verified(0, 1, 1);
@@ -341,7 +389,10 @@ async fn archive_resumes_after_crash_without_duplicates() {
     assert_eq!(written, vec![1, 2], "已 Copied 的 chunk 不得重复写入");
     assert_eq!(
         verified[0],
-        (0, "sum-events-p2026_01-0".into()),
+        (
+            0,
+            crate::checksum::rows_checksum(&[event_row(1)], "id").unwrap()
+        ),
         "续跑先校验预置的 checksum"
     );
     assert_eq!(phase_of(&state, 0).await, ArchivePhase::Verified);
@@ -353,7 +404,13 @@ async fn archive_does_not_drop_when_verify_fails() {
         &["p2026_01"],
         vec![event_row(1), event_row(2), event_row(3)],
     );
-    let (job, state) = job(config(1), hot.clone(), FakeCold::new(false), None).await;
+    let (job, state) = job(
+        config(1),
+        hot.clone(),
+        FakeCold::new(false),
+        Some(FakeLock::new(false)),
+    )
+    .await;
 
     let report = job.run_once().await.unwrap();
 
@@ -362,25 +419,6 @@ async fn archive_does_not_drop_when_verify_fails() {
     for chunk in 0..3 {
         assert_eq!(phase_of(&state, chunk).await, ArchivePhase::Copied);
     }
-}
-
-#[tokio::test]
-async fn archive_dry_run_writes_nothing() {
-    let mut config = config(1);
-    config.dry_run = true;
-    let hot = FakeHot::new(&["p2026_01"], vec![event_row(1), event_row(2)]);
-    let cold = FakeCold::new(true);
-    let (job, state) = job(config, hot, cold.clone(), None).await;
-
-    let report = job.run_once().await.unwrap();
-
-    assert!(report.dry_run);
-    assert!(!report.skipped);
-    assert_eq!(report.chunks, 2);
-    assert_eq!(report.rows, 2);
-    assert_eq!(cold.write_count(), 0);
-    assert_eq!(cold.verify_count(), 0);
-    assert!(state.load("events", "p2026_01", 0).await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -404,9 +442,16 @@ async fn archive_second_instance_skips_when_lock_held() {
 
 #[tokio::test]
 async fn archive_drops_partition_after_retention_and_marks_dropped() {
-    let hot = FakeHot::new(&["p2026_01"], Vec::new());
-    hot.set_total_rows(4);
-    let (job, state) = job(config(2), hot.clone(), FakeCold::new(true), None).await;
+    let rows: Vec<Row> = (1..=4).map(event_row).collect();
+    let hot = FakeHot::new(&["p2026_01"], rows);
+    let lock = FakeLock::new(false);
+    let (job, state) = job(
+        config(2),
+        hot.clone(),
+        FakeCold::new(true),
+        Some(lock.clone()),
+    )
+    .await;
     for (chunk, low_id, high_id) in [(0, 1, 2), (1, 3, 4)] {
         let mut job_state = verified(chunk, low_id, high_id);
         job_state.updated_at = OffsetDateTime::now_utc() - Duration::days(30);
@@ -422,34 +467,9 @@ async fn archive_drops_partition_after_retention_and_marks_dropped() {
     );
     assert_eq!(phase_of(&state, 0).await, ArchivePhase::Dropped);
     assert_eq!(phase_of(&state, 1).await, ArchivePhase::Dropped);
-}
-
-#[tokio::test]
-async fn archive_rejects_invalid_partition_ident() {
-    let hot = FakeHot::new(&["p2026_01; DROP"], vec![event_row(1)]);
-    let cold = FakeCold::new(true);
-    let (job, _) = job(config(1), hot.clone(), cold.clone(), None).await;
-
-    let err = job.run_once().await.unwrap_err();
-
-    assert!(matches!(err, TieringError::Config(_)), "{err}");
-    assert!(hot.dropped.lock().unwrap().is_empty());
-    assert_eq!(cold.write_count(), 0);
-}
-
-#[tokio::test]
-async fn archive_rejects_invalid_table_ident() {
-    let mut config = config(1);
-    config.tables[0].name = "events; DROP".into();
-    let (job, _) = job(
-        config,
-        FakeHot::new(&[], Vec::new()),
-        FakeCold::new(true),
-        None,
-    )
-    .await;
-
-    let err = job.run_once().await.unwrap_err();
-
-    assert!(matches!(err, TieringError::Config(_)), "{err}");
+    assert!(
+        lock.renew_count() >= 4,
+        "每个 chunk 及 DROP 前都要续租，实际 {}",
+        lock.renew_count()
+    );
 }

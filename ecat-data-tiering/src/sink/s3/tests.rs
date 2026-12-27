@@ -170,17 +170,24 @@ async fn s3_existing_key_skips_rewrite() {
     storage.insert(BUCKET, &key, existing);
     storage.reset();
 
-    sink.write_chunk(TABLE, PARTITION, 0, &rows(&[1]))
+    let checksum = sink
+        .write_chunk(TABLE, PARTITION, 0, &rows(&[1]))
         .await
         .expect("write");
     let ops = storage.ops();
     assert!(
         !ops.iter().any(|op| *op == format!("put {key}")),
-        "已存在的 chunk 不重传"
+        "已存在且内容一致的 chunk 不重传"
     );
     let manifest_put = format!("put {}", sink.manifest_key(TABLE, PARTITION, 0));
     assert!(ops.contains(&manifest_put), "manifest 是提交点，仍要写");
     assert_eq!(storage.object(&key).as_deref(), Some(existing.as_slice()));
+    assert!(
+        sink.verify_chunk(TABLE, PARTITION, 0, &checksum)
+            .await
+            .expect("verify"),
+        "补写 manifest 后抽样/全量校验都应通过"
+    );
 }
 
 #[tokio::test]
@@ -350,14 +357,6 @@ async fn s3_sample_verify_without_manifest_returns_false() {
     );
 }
 
-#[tokio::test]
-async fn s3_health_check_lists_prefix() {
-    let storage = Arc::new(FakeStorage::default());
-    let sink = make_sink(&storage, None);
-    sink.health_check().await.expect("health");
-    assert!(storage.ops().contains(&"list cold/".to_string()));
-}
-
 #[test]
 fn s3_constructor_rejects_bad_config() {
     let storage: Arc<dyn StorageClient> = Arc::new(FakeStorage::default());
@@ -493,3 +492,5 @@ fn live_config() -> Option<(S3Config, String)> {
         std::env::var("ECAT_TEST_S3_BUCKET").ok()?,
     ))
 }
+
+mod fixes;

@@ -5,7 +5,7 @@
 
 Nama Tionghoa Ecat: 一只猫 (seekor kucing)
 
-**Ecat** adalah framework microservice Rust yang sejajar dengan [go-kratos/kratos](https://github.com/go-kratos/kratos) v3 (v10.0.0 · 75 crates).
+**Ecat** adalah framework microservice Rust yang sejajar dengan [go-kratos/kratos](https://github.com/go-kratos/kratos) v3 (v10.0.0 · 74 crates).
 
 Menawarkan pengalaman pengembangan API-first, arsitektur komponen yang dapat dipasang, abstraksi middleware HTTP/gRPC terpadu, serta rantai alat CLI yang lengkap. Pengembang yang akrab dengan Kratos dapat langsung menggunakannya, sekaligus memanfaatkan sepenuhnya type-safety Rust, abstraksi biaya nol, dan performa ekstrem.
 
@@ -326,7 +326,6 @@ e-cat/
 ├── ecat-protos/                # Definisi Protobuf
 ├── ecat-errors/                # Sistem kode error
 ├── ecat-metadata/              # Propagasi metadata
-├── ecat-encoding/              # Abstraksi serialisasi
 ├── ecat-logging/               # Integrasi tracing
 ├── ecat-registry/              # Registrasi & penemuan layanan
 ├── ecat-config/                # Manajemen konfigurasi

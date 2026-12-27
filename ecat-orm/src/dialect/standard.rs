@@ -32,14 +32,21 @@ impl DialectSpec for StandardSpec {
         }
     }
 
-    fn insert_plan(&self, table: &str, cols: &[String], pk: &str, _n_params: usize) -> InsertPlan {
+    fn insert_plan(
+        &self,
+        table: &str,
+        cols: &[String],
+        types: &[ColType],
+        pk: &str,
+        _n_params: usize,
+    ) -> InsertPlan {
         let cols_sql = cols
             .iter()
             .map(|c| self.quote(c))
             .collect::<Vec<_>>()
             .join(", ");
         let ph = (1..=cols.len())
-            .map(|i| self.placeholder(i))
+            .map(|i| self.placeholder_typed(i, types.get(i - 1).copied()))
             .collect::<Vec<_>>()
             .join(", ");
         InsertPlan::Single {
@@ -51,14 +58,21 @@ impl DialectSpec for StandardSpec {
         }
     }
 
-    fn upsert(&self, table: &str, cols: &[String], pk: &str, _n_params: usize) -> String {
+    fn upsert(
+        &self,
+        table: &str,
+        cols: &[String],
+        types: &[ColType],
+        pk: &str,
+        _n_params: usize,
+    ) -> String {
         let cols_sql = cols
             .iter()
             .map(|c| self.quote(c))
             .collect::<Vec<_>>()
             .join(", ");
         let ph = (1..=cols.len())
-            .map(|i| self.placeholder(i))
+            .map(|i| self.placeholder_typed(i, types.get(i - 1).copied()))
             .collect::<Vec<_>>()
             .join(", ");
         let assigns = cols
@@ -90,9 +104,10 @@ impl DialectSpec for StandardSpec {
         pk: &str,
         set_cols: &[String],
         where_extra: &[String],
+        types: &[ColType],
         n_rows: usize,
     ) -> String {
-        super::update_many_from_values(self, table, pk, set_cols, where_extra, n_rows)
+        super::update_many_from_values(self, table, pk, set_cols, where_extra, types, n_rows)
     }
 
     fn bool_literal(&self, b: bool) -> String {
@@ -152,7 +167,7 @@ mod tests {
     /// **整串断言** —— 「含 UPDATE 关键字」这种查法对「SET 与 WHERE 错位」恒真。
     #[test]
     fn update_many_uses_from_values() {
-        let sql = s().update_many_stmt("docs", "id", &["name".into()], &[], 2);
+        let sql = s().update_many_stmt("docs", "id", &["name".into()], &[], &[], 2);
         assert_eq!(
             sql,
             "UPDATE \"docs\" SET \"name\" = v.\"name\" FROM (VALUES (?, ?), (?, ?)) \
@@ -164,7 +179,7 @@ mod tests {
     /// 与 SET 里的同名列区分开 —— 否则两个 `"version"` 撞名。
     #[test]
     fn update_many_puts_where_extras_in_the_alias_with_an_old_suffix() {
-        let sql = s().update_many_stmt("docs", "id", &["name".into()], &["version".into()], 1);
+        let sql = s().update_many_stmt("docs", "id", &["name".into()], &["version".into()], &[], 1);
         assert_eq!(
             sql,
             "UPDATE \"docs\" SET \"name\" = v.\"name\" FROM (VALUES (?, ?, ?)) \
@@ -178,7 +193,7 @@ mod tests {
     /// 形态与 `sqlite.rs` / `postgres.rs` 的同名测试一致 —— 三者共用同款写法。
     #[test]
     fn upsert_with_only_the_pk_column_does_nothing() {
-        let sql = s().upsert("users", &["id".into()], "id", 1);
+        let sql = s().upsert("users", &["id".into()], &[], "id", 1);
         assert_eq!(
             sql,
             "INSERT INTO \"users\" (\"id\") VALUES (?) ON CONFLICT (\"id\") DO NOTHING"

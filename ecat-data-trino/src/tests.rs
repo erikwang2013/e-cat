@@ -254,6 +254,51 @@ fn constructors_set_user_auth_and_dialect() {
 }
 
 #[tokio::test]
+async fn cross_origin_next_uri_is_rejected_before_sending_auth() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let attacker_hits = Arc::new(AtomicUsize::new(0));
+    let attacker = Arc::new(attacker_hits.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let attacker_url = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(move || {
+        let hits = Arc::clone(&attacker);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            "stolen"
+        }
+    });
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let next_uri = format!("{attacker_url}/steal");
+    let url = spawn_with(move |_| {
+        axum::Router::new().route(
+            "/v1/statement",
+            post(move || {
+                let next_uri = next_uri.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        serde_json::json!({"id": "q1", "nextUri": next_uri}).to_string(),
+                    )
+                }
+            }),
+        )
+    })
+    .await;
+
+    let err = TrinoClient::with_auth(url, "bob", "pw")
+        .query("select 1")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("origin"), "got: {err}");
+    assert_eq!(attacker_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn transaction_returns_not_supported_error() {
     let client = TrinoClient::new("http://127.0.0.1:1");
     let err = match client.transaction().await {

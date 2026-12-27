@@ -431,3 +431,44 @@ fn invalid_tls_config_is_a_config_error() {
         Err(WorkflowError::Config(_))
     ));
 }
+
+#[test]
+fn base_url_requires_https_outside_loopback() {
+    for bad in [
+        "http://example.com:8080",
+        "http://airflow:8080",
+        "http://10.0.0.1",
+    ] {
+        let cfg: WorkflowHttpConfig =
+            serde_json::from_str(&format!(r#"{{"base_url":"{bad}"}}"#)).unwrap();
+        assert!(
+            matches!(WorkflowHttp::new(cfg), Err(WorkflowError::Config(_))),
+            "{bad} must be rejected"
+        );
+    }
+    for ok in [
+        "http://localhost:1",
+        "http://127.0.0.1:1",
+        "http://[::1]:1",
+        "https://example.com",
+    ] {
+        let cfg: WorkflowHttpConfig =
+            serde_json::from_str(&format!(r#"{{"base_url":"{ok}"}}"#)).unwrap();
+        assert!(WorkflowHttp::new(cfg).is_ok(), "{ok} must be allowed");
+    }
+}
+
+#[test]
+fn debug_redacts_http_config_secrets() {
+    let cfg: WorkflowHttpConfig = serde_json::from_str(
+        r#"{"base_url":"https://example.com","username":"u","password":"s3cret",
+            "bearer_token":"tok123","headers":{"X-Api-Key":"headersecret"}}"#,
+    )
+    .unwrap();
+    let dbg = format!("{cfg:?}");
+    for secret in ["s3cret", "tok123", "headersecret"] {
+        assert!(!dbg.contains(secret), "leaked {secret}: {dbg}");
+    }
+    assert!(dbg.contains("***"), "{dbg}");
+    assert!(dbg.contains("X-Api-Key"), "{dbg}");
+}

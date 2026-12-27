@@ -5,7 +5,7 @@
 
 Ecat中文名：一只猫
 
-**一只猫** 是对标 [go-kratos/kratos](https://github.com/go-kratos/kratos) v3 的 Rust 微服务框架（v10.0.0 · 75 crates）。
+**一只猫** 是对标 [go-kratos/kratos](https://github.com/go-kratos/kratos) v3 的 Rust 微服务框架（v10.0.0 · 74 crates）。
 
 提供 API-first 开发体验、可插拔的组件架构、统一的 HTTP/gRPC 中间件抽象，以及完备的 CLI 工具链。让熟悉 Kratos 的开发者可以无缝上手，同时充分利用 Rust 的类型安全、零成本抽象和极致性能。
 
@@ -349,7 +349,6 @@ e-cat/
 ├── ecat-protos/                # Protobuf 定义
 ├── ecat-errors/                # 错误码体系
 ├── ecat-metadata/              # 元数据传递
-├── ecat-encoding/              # 序列化抽象
 ├── ecat-logging/               # tracing 集成
 ├── ecat-registry/              # 服务注册发现
 ├── ecat-config/                # 配置管理

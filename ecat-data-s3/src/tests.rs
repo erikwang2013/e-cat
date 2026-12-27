@@ -211,3 +211,99 @@ async fn requests_carry_all_signed_headers() {
         "hash mismatch in:\n{head}"
     );
 }
+
+fn config_for(endpoint: &str) -> S3Config {
+    S3Config {
+        endpoint: endpoint.into(),
+        region: "us-east-1".into(),
+        access_key: "AKIAIOSFODNN7EXAMPLE".into(),
+        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+        tls: None,
+        query_timeout_secs: None,
+        breaker: None,
+        max_concurrency: None,
+    }
+}
+
+#[test]
+fn endpoint_trailing_slash_normalized_no_double_slash_in_url() {
+    let client = S3Client::from_config(config_for("http://minio.local:9000/")).unwrap();
+    assert_eq!(client.endpoint, "http://minio.local:9000");
+    assert_eq!(client.host, "minio.local:9000");
+    let path = client.object_path("bucket", "key");
+    let (url, _, _, _) = client.signed_request("PUT", &path, &[], b"data");
+    assert_eq!(url, "http://minio.local:9000/bucket/key");
+    assert!(!url.contains("//bucket"), "double slash: {url}");
+}
+
+#[test]
+fn endpoint_path_prefix_included_in_url_and_consistent_with_signature() {
+    let client = S3Client::from_config(config_for("https://proxy.local/s3/")).unwrap();
+    assert_eq!(client.endpoint, "https://proxy.local/s3");
+    assert_eq!(client.host, "proxy.local");
+    let path = client.object_path("bucket", "a b");
+    let (url, auth, amz_date, payload_hash) = client.signed_request("PUT", &path, &[], b"data");
+    assert_eq!(url, "https://proxy.local/s3/bucket/a%20b");
+    // 签名必须使用与 URL 相同的带前缀路径（signed == sent）。
+    let expected = signing::sign(
+        "PUT",
+        "proxy.local",
+        "/s3/bucket/a b",
+        &[],
+        &payload_hash,
+        &signing::Credentials {
+            access_key: "AKIAIOSFODNN7EXAMPLE",
+            secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            region: "us-east-1",
+        },
+        &signing::SigTime {
+            amz_date: amz_date.clone(),
+            date_stamp: amz_date[..8].to_string(),
+        },
+    );
+    assert_eq!(auth, expected);
+}
+
+#[test]
+fn endpoint_rejects_unsupported_scheme() {
+    let err = match S3Client::from_config(config_for("ftp://host")) {
+        Ok(_) => panic!("unsupported scheme must be rejected"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("unsupported scheme"), "got: {err}");
+}
+
+#[tokio::test]
+async fn dot_segment_keys_and_buckets_rejected_before_network() {
+    // 端口 1 不可达：若校验没在联网前生效，延迟/连接错误会暴露回归。
+    let client = S3Client::from_config(config_for("http://127.0.0.1:1")).unwrap();
+    for key in ["a/../b", "./a", "a/./b", "..", "."] {
+        for err in [
+            client.put("bucket", key, b"x").await.unwrap_err(),
+            client.get("bucket", key).await.unwrap_err(),
+            client.delete("bucket", key).await.unwrap_err(),
+        ] {
+            let msg = err.to_string();
+            assert!(msg.contains("invalid key"), "key {key}: {msg}");
+        }
+    }
+    let err = client.list("..", "").await.unwrap_err();
+    assert!(err.to_string().contains("invalid bucket"), "got: {err}");
+    let err = client.put("../bucket", "k", b"x").await.unwrap_err();
+    assert!(err.to_string().contains("invalid bucket"), "got: {err}");
+}
+
+#[test]
+fn config_debug_redacts_credentials() {
+    let cfg: S3Config = serde_json::from_value(serde_json::json!({
+        "endpoint": "localhost:9000",
+        "region": "us-east-1",
+        "access_key": "super-secret-access",
+        "secret_key": "super-secret-key",
+    }))
+    .unwrap();
+    let dbg = format!("{cfg:?}");
+    assert!(!dbg.contains("super-secret-access"), "got: {dbg}");
+    assert!(!dbg.contains("super-secret-key"), "got: {dbg}");
+    assert!(dbg.contains("***"), "got: {dbg}");
+}

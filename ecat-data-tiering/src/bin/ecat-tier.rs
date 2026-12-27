@@ -222,7 +222,7 @@ mod tests {
                 name: "events".into(),
                 time_col: "ts".into(),
                 id_col: "id".into(),
-                retention_days: 365,
+                retention_days: None,
                 target: ColdTarget::Clickhouse,
                 filter: None,
             }],

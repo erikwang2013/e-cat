@@ -3,12 +3,15 @@
 //! 按协调日志决策重放 COMMIT/ROLLBACK。
 use super::coordinator::{LogRow, RecoveryReport, TwoPhaseCoordinator, XaError, XaParticipant};
 use std::sync::Arc;
+use std::time::Duration;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 impl TwoPhaseCoordinator {
-    /// 应在启动时、开始接受 2PC 工作之前调用；带 fence 时同一时刻只有一个恢复者。
-    /// 不要在服务进程中周期调用：恢复会把本进程仍 active 的 `started` 分支按日志
-    /// 回滚。崩溃进程的 active 分支随固定连接断开由数据库回滚，因此 `started` 行
-    /// 只对已停止的进程有意义（或确认本进程没有任何 active 2PC 事务后再调用）。
+    /// 带 fence 时同一时刻只有一个恢复者。只处理 `updated_at` 超过
+    /// `lease_timeout`（默认 60s）的日志行：活跃事务由心跳持续续租，滚动发布时
+    /// 新实例不会误回滚旧实例仍在进行的 2PC 事务。旧数据行无 updated_at 时按
+    /// 过期处理，仍可被恢复。
     pub async fn recover(&self) -> Result<RecoveryReport, XaError> {
         self.ensure_schema().await?;
         let guard = self.acquire_fence().await?;
@@ -32,7 +35,12 @@ impl TwoPhaseCoordinator {
             recovered: 0,
             failed: 0,
         };
+        let now = OffsetDateTime::now_utc();
         for row in rows {
+            if !lease_expired(&row, now, self.lease_timeout) {
+                tracing::debug!(tx = %row.id, "2PC recovery skipped: lease still fresh");
+                continue;
+            }
             let participants = match self.participants_for(&row.participants) {
                 Some(participants) => participants,
                 None => {
@@ -114,6 +122,22 @@ async fn already_resolved(participant: &dyn XaParticipant, id: &str) -> bool {
         Err(error) => {
             tracing::debug!(tx = id, %error, "XA RECOVER failed; replaying log decision");
             false
+        }
+    }
+}
+
+fn lease_expired(row: &LogRow, now: OffsetDateTime, lease_timeout: Duration) -> bool {
+    let Some(raw) = row.updated_at.as_deref() else {
+        return true;
+    };
+    match OffsetDateTime::parse(raw, &Rfc3339) {
+        Ok(updated) => {
+            let lease = time::Duration::try_from(lease_timeout).unwrap_or(time::Duration::ZERO);
+            now - updated >= lease
+        }
+        Err(error) => {
+            tracing::warn!(tx = %row.id, %error, "invalid 2PC log updated_at; lease treated as expired");
+            true
         }
     }
 }

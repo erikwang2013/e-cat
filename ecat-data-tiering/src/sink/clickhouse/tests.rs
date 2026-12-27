@@ -379,11 +379,13 @@ async fn clickhouse_verify_chunk_accepts_quoted_64bit_fields() {
 }
 
 #[tokio::test]
-async fn clickhouse_verify_chunk_skips_sample_read_when_disabled() {
+async fn clickhouse_verify_chunk_reads_cold_when_sample_disabled() {
     let fake = Fake::spawn().await;
-    let digest = chunk_digest(&rows(&[1, 2, 3]), ID_COL, None).unwrap();
+    let chunk = rows(&[1, 2, 3]);
+    let digest = chunk_digest(&chunk, ID_COL, None).unwrap();
     assert!(digest.sample_checksum.is_empty());
     fake.set_metadata(&digest);
+    fake.set_cold(&chunk);
     for sample in [None, Some(0.0)] {
         let sink = fake.sink(sample);
         assert!(
@@ -397,7 +399,30 @@ async fn clickhouse_verify_chunk_skips_sample_read_when_disabled() {
         sql.iter().any(|s| s.contains("FROM ecat_tier_checksums")),
         "metadata SELECT must have been issued: {sql:?}"
     );
-    assert!(!sql.iter().any(|s| s.contains("SELECT *")), "{sql:?}");
+    assert_eq!(
+        sql.iter().filter(|s| s.contains("SELECT *")).count(),
+        2,
+        "不抽样也必须回读冷表（每个 sink 一次）: {sql:?}"
+    );
+
+    // 冷行被篡改或缺失 -> 即使元数据 checksum 匹配也必须返回 false。
+    let mut tampered = rows(&[1, 2, 3]);
+    tampered[1] = row(2, "tampered");
+    fake.set_cold(&tampered);
+    let sink = fake.sink(None);
+    assert!(
+        !sink
+            .verify_chunk("events", "p202601", 0, &digest.checksum)
+            .await
+            .unwrap()
+    );
+    fake.set_cold(&rows(&[1, 2]));
+    assert!(
+        !sink
+            .verify_chunk("events", "p202601", 0, &digest.checksum)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -460,3 +485,5 @@ async fn clickhouse_live_write_verify_roundtrip() {
         .await
         .unwrap();
 }
+
+mod fixes;

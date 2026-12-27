@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use ecat_data::{Row, Shutdown};
 use tokio::sync::Notify;
 
-use super::{FakeCold, FakeHot, config, event_row, job, phase_of};
+use super::{FakeCold, FakeHot, FakeLock, config, event_row, job, phase_of};
 use crate::{ArchivePhase, ColdSink, TieringError};
 
 const BOUND: StdDuration = StdDuration::from_millis(100);
@@ -18,7 +18,7 @@ async fn shutdown_cancels_archive_within_100ms() {
         config(1),
         FakeHot::new(&[], Vec::new()),
         FakeCold::new(true),
-        None,
+        Some(FakeLock::new(false)),
     )
     .await;
     // 轮次间隔 60s：没有停机就得等满它。
@@ -37,7 +37,7 @@ async fn shutdown_cancels_archive_within_100ms() {
 async fn run_until_finishes_current_chunk_before_exit() {
     let hot = FakeHot::new(&["p2026_01"], vec![event_row(1)]);
     let cold = Arc::new(GatedCold::default());
-    let (job, state) = job(config(1), hot, cold.clone(), None).await;
+    let (job, state) = job(config(1), hot, cold.clone(), Some(FakeLock::new(false))).await;
     let (handle, mut shutdown) = Shutdown::new();
     let running = tokio::spawn(async move { job.run_until(&mut shutdown).await });
 

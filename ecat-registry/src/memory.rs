@@ -142,6 +142,14 @@ mod tests {
         panic!("auto-deregister on drop never ran");
     }
 
+    #[tokio::test]
+    async fn explicit_deregister_awaits_and_skips_drop_retry() {
+        let reg = MemoryRegistry::new();
+        let registration = reg.register(test_service("explicit")).await.unwrap();
+        registration.deregister().await.unwrap();
+        assert!(reg.discover("explicit").await.unwrap().is_empty());
+    }
+
     #[test]
     fn service_info_builder_defaults() {
         let svc = ServiceInfo::new("s", "1.0");

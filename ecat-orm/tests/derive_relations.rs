@@ -272,3 +272,38 @@ fn set_relation_propagates_target_parse_errors() {
         .unwrap_err();
     assert!(matches!(e, OrmError::UnknownColumn(_)), "got: {e:?}");
 }
+
+#[derive(Entity)]
+#[entity(table = "soft_posts")]
+pub struct SoftPost {
+    #[entity(pk)]
+    pub id: i64,
+    pub host_id: i64,
+    #[entity(soft_delete)]
+    pub deleted_at: Option<String>,
+}
+
+#[derive(Entity)]
+#[entity(table = "soft_hosts")]
+pub struct SoftHost {
+    #[entity(pk)]
+    pub id: i64,
+    #[entity(has_many = "SoftPost", foreign_key = "host_id")]
+    pub posts: Vec<SoftPost>,
+}
+
+/// 关联元数据携带目标实体的软删除列与主键：预加载据此过滤软删行、给单值
+/// 关联排序（单靠表名/fk 猜不出目标有没有软删除）。
+#[test]
+fn relation_meta_carries_target_soft_delete_and_pk() {
+    let r = SoftHost::META.relation("posts").unwrap();
+    assert_eq!(r.target_soft_delete, Some("deleted_at"));
+    assert_eq!(r.target_pk, "id");
+
+    let r = User::META.relation("posts").unwrap();
+    assert_eq!(r.target_soft_delete, None);
+    assert_eq!(r.target_pk, "id");
+
+    let r = TagLink::META.relation("tag").unwrap();
+    assert_eq!(r.target_pk, "code", "目标主键不是 id");
+}

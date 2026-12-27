@@ -32,6 +32,11 @@ impl SlidingWindow {
         self.successes + self.failures
     }
 
+    pub(crate) fn failures(&mut self) -> u64 {
+        self.rotate();
+        self.failures
+    }
+
     pub(crate) fn failure_ratio(&mut self) -> f64 {
         let total = self.total();
         if total == 0 {
@@ -76,9 +81,11 @@ mod tests {
         let mut w = SlidingWindow::new(Duration::from_secs(60));
         w.record(false);
         w.record(false);
+        assert_eq!(w.failures(), 2);
         assert_eq!(w.failure_ratio(), 1.0);
         w.clear();
         assert_eq!(w.total(), 0);
+        assert_eq!(w.failures(), 0);
         assert_eq!(w.failure_ratio(), 0.0);
     }
 }

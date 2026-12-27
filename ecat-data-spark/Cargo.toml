@@ -13,7 +13,7 @@ categories.workspace = true
 ecat-data = { version = "10.0.0", path = "../ecat-data" }
 async-trait.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 ecat-tls = { version = "10.0.0", path = "../ecat-tls" }
 # 出站熔断：逐 client 一个。

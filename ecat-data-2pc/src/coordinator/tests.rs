@@ -20,6 +20,11 @@ struct FakeState {
     fail_prepare: bool,
     fail_commit: bool,
     fail_recover: bool,
+    /// 模拟数据库直接返回指定错误（不改变分支状态）。
+    commit_error: Option<String>,
+    rollback_error: Option<String>,
+    /// `xa_release` 收到的 XID（固定连接清理记录）。
+    released: Vec<String>,
     /// START 后、PREPARE 前的分支（`XA RECOVER` 不可见）。
     active: Vec<String>,
     /// 已 PREPARE 的 in-doubt 分支（`XA RECOVER` 返回的集合）。
@@ -62,6 +67,9 @@ impl XaParticipant for FakeXa {
     async fn xa_commit(&self, xid: &str) -> Result<(), XaError> {
         let mut state = self.state.lock().await;
         state.log.push("commit".into());
+        if let Some(error) = state.commit_error.clone() {
+            return Err(XaError::Database(error));
+        }
         state.active.retain(|known| known != xid);
         state.in_doubt.retain(|known| known != xid);
         if state.fail_commit {
@@ -73,9 +81,16 @@ impl XaParticipant for FakeXa {
     async fn xa_rollback(&self, xid: &str) -> Result<(), XaError> {
         let mut state = self.state.lock().await;
         state.log.push("rollback".into());
+        if let Some(error) = state.rollback_error.clone() {
+            return Err(XaError::Database(error));
+        }
         state.active.retain(|known| known != xid);
         state.in_doubt.retain(|known| known != xid);
         Ok(())
+    }
+
+    async fn xa_release(&self, xid: &str) {
+        self.state.lock().await.released.push(xid.to_owned());
     }
 
     async fn xa_recover(&self) -> Result<Vec<String>, XaError> {
@@ -200,6 +215,7 @@ async fn coordinator_crash_after_prepare_recovers_commit() {
         .insert_log("tx-1", "prepared", &["p1", "p2"], Some("commit"))
         .await
         .unwrap();
+    coordinator.expire_log_lease("tx-1").await.unwrap();
 
     let report = coordinator.recover().await.unwrap();
     assert_eq!(
@@ -225,6 +241,7 @@ async fn commit_and_rollback_are_idempotent() {
         .insert_log("tx-commit", "prepared", &["p1", "p2"], Some("commit"))
         .await
         .unwrap();
+    coordinator.expire_log_lease("tx-commit").await.unwrap();
     assert_eq!(coordinator.recover().await.unwrap().recovered, 1);
     assert_eq!(coordinator.recover().await.unwrap().recovered, 0);
     assert_eq!(
@@ -257,6 +274,7 @@ async fn commit_and_rollback_are_idempotent() {
         )
         .await
         .unwrap();
+    coordinator.expire_log_lease("tx-rollback").await.unwrap();
     assert_eq!(coordinator.recover().await.unwrap().recovered, 1);
     assert_eq!(coordinator.recover().await.unwrap().recovered, 0);
     for log in [log(&log3).await, log(&log4).await] {
@@ -266,253 +284,6 @@ async fn commit_and_rollback_are_idempotent() {
             "{log:?}"
         );
     }
-}
-
-#[tokio::test]
-async fn xa_recover_lists_in_doubt() {
-    let (participant, _) = fake_with_in_doubt(&["in-doubt-xid"]);
-    let in_doubt = participant.xa_recover().await.unwrap();
-    assert_eq!(in_doubt, vec!["in-doubt-xid"]);
-}
-
-fn registry_of(
-    entries: &[(&str, Arc<dyn XaParticipant>)],
-) -> HashMap<String, Arc<dyn XaParticipant>> {
-    entries
-        .iter()
-        .map(|(name, participant)| ((*name).to_owned(), Arc::clone(participant)))
-        .collect()
-}
-
-async fn seed_log(
-    coordinator: &TwoPhaseCoordinator,
-    id: &str,
-    status: &str,
-    decision: Option<&str>,
-) {
-    coordinator.ensure_schema().await.unwrap();
-    coordinator
-        .insert_log(id, status, &["p1", "p2"], decision)
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn recovery_commits_participants_listing_the_xid() {
-    let (p1, log1) = fake_with_in_doubt(&["tx-present"]);
-    let (p2, log2) = fake_with_in_doubt(&["tx-present"]);
-    let coordinator = TwoPhaseCoordinator::new(db().await, registry(p1, p2));
-    seed_log(&coordinator, "tx-present", "committing", Some("commit")).await;
-
-    let report = coordinator.recover().await.unwrap();
-    assert_eq!(
-        report,
-        RecoveryReport {
-            recovered: 1,
-            failed: 0
-        }
-    );
-    for log in [log(&log1).await, log(&log2).await] {
-        assert_eq!(
-            log.iter().filter(|entry| *entry == "commit").count(),
-            1,
-            "in-doubt participant must be committed once: {log:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn recovery_skips_participants_without_the_in_doubt_xid() {
-    let (p1, log1) = fake_with_in_doubt(&["tx-absent"]);
-    let (p2, log2) = fake_with_in_doubt(&[]);
-    let coordinator = TwoPhaseCoordinator::new(db().await, registry(p1, p2));
-    seed_log(&coordinator, "tx-absent", "prepared", Some("commit")).await;
-
-    let report = coordinator.recover().await.unwrap();
-    assert_eq!(
-        report,
-        RecoveryReport {
-            recovered: 1,
-            failed: 0
-        }
-    );
-    assert_eq!(
-        log(&log1)
-            .await
-            .iter()
-            .filter(|entry| *entry == "commit")
-            .count(),
-        1
-    );
-    assert!(
-        !log(&log2).await.contains(&"commit".to_owned()),
-        "participant without the XID must not be reissued: {:?}",
-        log(&log2).await
-    );
-    let row = coordinator.load_log("tx-absent").await.unwrap().unwrap();
-    assert_eq!(row.status, "committed");
-}
-
-#[tokio::test]
-async fn recovery_skips_prepared_rollback_participants_without_the_in_doubt_xid() {
-    let (p1, log1) = fake_with_in_doubt(&["tx-absent-rollback"]);
-    let (p2, log2) = fake_with_in_doubt(&[]);
-    let coordinator = TwoPhaseCoordinator::new(db().await, registry(p1, p2));
-    seed_log(
-        &coordinator,
-        "tx-absent-rollback",
-        "prepared",
-        Some("rollback"),
-    )
-    .await;
-
-    let report = coordinator.recover().await.unwrap();
-    assert_eq!(
-        report,
-        RecoveryReport {
-            recovered: 1,
-            failed: 0
-        }
-    );
-    assert_eq!(
-        log(&log1)
-            .await
-            .iter()
-            .filter(|entry| *entry == "rollback")
-            .count(),
-        1
-    );
-    assert!(
-        !log(&log2).await.contains(&"rollback".to_owned()),
-        "participant without the XID must not be reissued: {:?}",
-        log(&log2).await
-    );
-    let row = coordinator
-        .load_log("tx-absent-rollback")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.status, "rolled_back");
-}
-
-#[tokio::test]
-async fn rolling_back_replays_active_branch_not_listed_by_xa_recover() {
-    // END 但未 PREPARE 的分支仍是 active，XA RECOVER 看不到；不能因空列表而跳过。
-    let (p1, state1) = fake_with(FakeState {
-        active: vec!["tx-rolling-active".into()],
-        ..FakeState::default()
-    });
-    let coordinator = TwoPhaseCoordinator::new(db().await, registry_of(&[("p1", p1)]));
-    coordinator.ensure_schema().await.unwrap();
-    coordinator
-        .insert_log(
-            "tx-rolling-active",
-            "rolling_back",
-            &["p1"],
-            Some("rollback"),
-        )
-        .await
-        .unwrap();
-
-    let report = coordinator.recover().await.unwrap();
-    assert_eq!(
-        report,
-        RecoveryReport {
-            recovered: 1,
-            failed: 0
-        }
-    );
-    let entries = log(&state1).await;
-    assert!(entries.contains(&"end".to_owned()), "must END: {entries:?}");
-    assert!(
-        entries.contains(&"rollback".to_owned()),
-        "must ROLLBACK the active branch: {entries:?}"
-    );
-    assert!(
-        state1.lock().await.active.is_empty(),
-        "recovery must resolve the active branch"
-    );
-    let row = coordinator
-        .load_log("tx-rolling-active")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.status, "rolled_back");
-}
-
-#[tokio::test]
-async fn recovery_replays_log_when_xa_recover_fails() {
-    let (p1, state1) = fake_with(FakeState {
-        fail_recover: true,
-        fail_commit: true,
-        ..FakeState::default()
-    });
-    let (p2, _) = fake_with_in_doubt(&["tx-recover-error"]);
-    let coordinator = TwoPhaseCoordinator::new(db().await, registry_of(&[("p1", p1), ("p2", p2)]));
-    seed_log(&coordinator, "tx-recover-error", "prepared", Some("commit")).await;
-
-    let report = coordinator.recover().await.unwrap();
-    assert_eq!(
-        report,
-        RecoveryReport {
-            recovered: 0,
-            failed: 1
-        },
-        "xa_recover failure must fall back to replay and report the failed attempt"
-    );
-    assert!(
-        log(&state1).await.contains(&"commit".to_owned()),
-        "recover error must not suppress the log replay"
-    );
-    let row = coordinator
-        .load_log("tx-recover-error")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        row.status, "prepared",
-        "failed recovery must stay retryable"
-    );
-
-    state1.lock().await.fail_commit = false;
-    let report = coordinator.recover().await.unwrap();
-    assert_eq!(
-        report,
-        RecoveryReport {
-            recovered: 1,
-            failed: 0
-        }
-    );
-    let row = coordinator
-        .load_log("tx-recover-error")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.status, "committed");
-}
-
-#[tokio::test]
-async fn started_recovery_rolls_back_without_in_doubt_cross_check() {
-    // `started` 的 XID 是 active 事务，XA RECOVER 不会列出；仍须按日志回滚。
-    let (p1, log1) = fake_with_in_doubt(&[]);
-    let coordinator = TwoPhaseCoordinator::new(db().await, registry_of(&[("p1", p1)]));
-    coordinator.ensure_schema().await.unwrap();
-    coordinator
-        .insert_log("tx-started", "started", &["p1"], None)
-        .await
-        .unwrap();
-
-    let report = coordinator.recover().await.unwrap();
-    assert_eq!(
-        report,
-        RecoveryReport {
-            recovered: 1,
-            failed: 0
-        }
-    );
-    assert!(log(&log1).await.contains(&"rollback".to_owned()));
-    let row = coordinator.load_log("tx-started").await.unwrap().unwrap();
-    assert_eq!(row.status, "rolled_back");
 }
 
 #[cfg(feature = "sqlx")]
@@ -525,3 +296,5 @@ async fn unsupported_dialect_is_rejected() {
         Ok(_) => panic!("SQLite must not be accepted as an XA participant"),
     }
 }
+
+mod recovery;

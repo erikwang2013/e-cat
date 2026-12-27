@@ -10,6 +10,7 @@ use time::{OffsetDateTime, UtcOffset};
 use crate::TieringError;
 
 const TABLE: &str = "tier_archive_jobs";
+const LOCK_TABLE: &str = "tier_archive_locks";
 
 /// 归档 chunk 的阶段；只允许 `Pending → Copied → Verified → Dropped`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +22,7 @@ pub enum ArchivePhase {
 }
 
 impl ArchivePhase {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Copied => "copied",
@@ -96,7 +97,39 @@ impl ArchiveStateStore {
             rows = rows_col(dialect)
         );
         self.db.execute(&sql).await?;
+        self.db
+            .execute(&format!(
+                "CREATE TABLE IF NOT EXISTS {LOCK_TABLE} (
+                    lock_key VARCHAR(255) NOT NULL,
+                    token VARCHAR(255) NOT NULL,
+                    fence BIGINT NOT NULL,
+                    expires_at BIGINT NOT NULL,
+                    PRIMARY KEY (lock_key)
+                )"
+            ))
+            .await?;
         Ok(())
+    }
+
+    /// 只在主键不存在时播种新行（`ON CONFLICT DO NOTHING` / `INSERT IGNORE`）；
+    /// 已有行返回 `false`，不会把 `Verified`/`Dropped` 覆盖回 `Pending`。
+    pub async fn seed(&self, s: &ArchiveJobState) -> Result<bool, TieringError> {
+        let dialect = self.dialect()?;
+        let sql = match dialect {
+            Dialect::MySql => format!(
+                "INSERT IGNORE INTO {TABLE} ({cols}) VALUES ({ph})",
+                cols = columns(dialect),
+                ph = placeholders(dialect, 9),
+            ),
+            _ => format!(
+                "INSERT INTO {TABLE} ({cols}) VALUES ({ph}) \
+                 ON CONFLICT (table_name, partition_name, chunk) DO NOTHING",
+                cols = columns(dialect),
+                ph = placeholders(dialect, 9),
+            ),
+        };
+        let inserted = self.db.execute_with(&sql, &row_params(s)?).await?;
+        Ok(inserted > 0)
     }
 
     /// 按主键整行写入（幂等）：已存在则覆盖，不做状态机校验。
@@ -122,26 +155,7 @@ impl ArchiveStateStore {
                 ph = placeholders(dialect, 9),
             ),
         };
-        let params = [
-            Value::String(s.table.clone()),
-            Value::String(s.partition.clone()),
-            Value::Number(
-                i64::try_from(s.chunk)
-                    .map_err(|_| out_of_range("chunk"))?
-                    .into(),
-            ),
-            Value::Number(s.low_id.into()),
-            Value::Number(s.high_id.into()),
-            Value::Number(
-                i64::try_from(s.rows)
-                    .map_err(|_| out_of_range("rows"))?
-                    .into(),
-            ),
-            s.checksum.clone().map_or(Value::Null, Value::String),
-            Value::String(s.phase.as_str().into()),
-            Value::String(fmt_ts(s.updated_at)?),
-        ];
-        self.db.execute_with(&sql, &params).await?;
+        self.db.execute_with(&sql, &row_params(s)?).await?;
         Ok(())
     }
 
@@ -338,6 +352,28 @@ impl ArchiveStateStore {
     }
 }
 
+fn row_params(s: &ArchiveJobState) -> Result<[Value; 9], TieringError> {
+    Ok([
+        Value::String(s.table.clone()),
+        Value::String(s.partition.clone()),
+        Value::Number(
+            i64::try_from(s.chunk)
+                .map_err(|_| out_of_range("chunk"))?
+                .into(),
+        ),
+        Value::Number(s.low_id.into()),
+        Value::Number(s.high_id.into()),
+        Value::Number(
+            i64::try_from(s.rows)
+                .map_err(|_| out_of_range("rows"))?
+                .into(),
+        ),
+        s.checksum.clone().map_or(Value::Null, Value::String),
+        Value::String(s.phase.as_str().into()),
+        Value::String(fmt_ts(s.updated_at)?),
+    ])
+}
+
 /// 同 [`ArchiveStateStore::reset_partition`]，供只有 `&dyn SqlExecutor` 的恢复路径使用。
 pub(crate) async fn reset_partition(
     db: &dyn SqlExecutor,
@@ -425,6 +461,8 @@ fn uint(row: &Row, col: &str) -> Result<u64, TieringError> {
     u64::try_from(int(row, col)?)
         .map_err(|_| TieringError::State(format!("archive state column `{col}` is negative")))
 }
+
+mod lock;
 
 #[cfg(test)]
 mod tests;

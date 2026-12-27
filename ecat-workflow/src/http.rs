@@ -7,6 +7,7 @@ use ecat_tls::TlsClientConfig;
 use reqwest::Method;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -14,11 +15,17 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_MAX_CONCURRENCY: usize = 32;
 
+/// 明文 http 仅允许回环地址（开发用）；其余必须 https，避免凭据明文传输。
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost") || host == "::1" || host.starts_with("127.")
+}
+
 /// HTTP 出站配置。
 ///
 /// 适配器用 `#[serde(flatten)]` 把它嵌进自己的配置结构，因此这些字段名就是
 /// 配置文件里的键；适配器自有字段**不得**与下列字段重名（重名会被这里吞掉）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct WorkflowHttpConfig {
     pub base_url: String,
     #[serde(default)]
@@ -45,6 +52,23 @@ pub struct WorkflowHttpConfig {
     /// 并发上限。`0` = **不限并发**（不建信号量）；未配置 = 32。
     #[serde(default)]
     pub max_concurrency: Option<usize>,
+}
+
+impl fmt::Debug for WorkflowHttpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headers: Vec<(&str, &str)> = self.headers.keys().map(|k| (k.as_str(), "***")).collect();
+        f.debug_struct("WorkflowHttpConfig")
+            .field("base_url", &self.base_url)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("bearer_token", &self.bearer_token.as_ref().map(|_| "***"))
+            .field("headers", &headers)
+            .field("tls", &self.tls)
+            .field("query_timeout_secs", &self.query_timeout_secs)
+            .field("breaker", &self.breaker)
+            .field("max_concurrency", &self.max_concurrency)
+            .finish()
+    }
 }
 
 /// `0` = 显式禁用超时；未配置 = 30 秒。
@@ -85,6 +109,14 @@ pub struct WorkflowHttp {
 impl WorkflowHttp {
     /// 构造外壳。同步、不做网络 I/O；TLS 证书文件在此时读取。
     pub fn new(cfg: WorkflowHttpConfig) -> Result<Self, WorkflowError> {
+        let parsed = reqwest::Url::parse(&cfg.base_url)
+            .map_err(|e| WorkflowError::Config(format!("invalid base_url: {e}")))?;
+        let host = parsed.host_str().unwrap_or("");
+        if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback_host(host)) {
+            return Err(WorkflowError::Config(
+                "workflow base_url must use https (plain http is only allowed for loopback)".into(),
+            ));
+        }
         let client = ecat_tls::build_reqwest_client(&cfg.tls)
             .map_err(|e| WorkflowError::Config(format!("TLS: {e}")))?;
         Ok(Self {

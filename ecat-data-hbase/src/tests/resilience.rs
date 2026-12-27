@@ -103,13 +103,13 @@ fn client_at(url: &str, timeout_secs: u64, max_concurrency: Option<usize>) -> Hb
     HbaseClient::from_config(cfg).unwrap()
 }
 
-/// breaker 那半条用**非默认**配置（`failure_ratio: 1.1`）：配置生效时 5 次失败
-/// 仍 `Closed`，用了默认阈值（0.5）则会 `Open` ⇒ 能区分两者。
+/// breaker 那半条用**非默认**配置（`failure_ratio: 0.9`）：4 失败 + 1 成功（失败率
+/// 0.8）时配置生效仍 `Closed`，用了默认阈值（0.5）则会 `Open` ⇒ 能区分两者。
 #[tokio::test]
 async fn config_wires_timeout_concurrency_and_breaker() {
     let cfg: HbaseConfig = serde_json::from_str(
         r#"{"base_url":"http://127.0.0.1:1","query_timeout_secs":1,
-            "max_concurrency":3,"breaker":{"failure_ratio":1.1}}"#,
+            "max_concurrency":3,"breaker":{"failure_ratio":0.9}}"#,
     )
     .unwrap();
     let c = HbaseClient::from_config(cfg).unwrap();
@@ -124,13 +124,14 @@ async fn config_wires_timeout_concurrency_and_breaker() {
     assert_eq!(c.breaker().state(), BreakerState::Closed);
 
     let fail = || async { Err::<(), &str>("backend down") };
-    for _ in 0..5 {
+    for _ in 0..4 {
         let _ = c.breaker().call(fail).await;
     }
+    let _ = c.breaker().call(|| async { Ok::<(), &str>(()) }).await;
     assert_eq!(
         c.breaker().state(),
         BreakerState::Closed,
-        "配置里的 failure_ratio: 1.1 没生效（退回了默认 0.5？）"
+        "配置里的 failure_ratio: 0.9 没生效（退回了默认 0.5？4/5 失败本该开断）"
     );
     assert_eq!(c.breaker().opened_total(), 0);
 }

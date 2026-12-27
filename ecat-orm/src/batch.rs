@@ -11,25 +11,56 @@
 //!   （向上取整就超限，取 0 就一行都不做 —— 静默丢数据，见 `chunk_size`）。
 //! - 各块的受影响行数**累加**后返回。
 
-use ecat_data::{RdbmsError, SqlExecutor};
+use ecat_data::{RdbmsError, SqlExecutor, Transaction};
 use serde_json::Value;
 
 use crate::crud::{insert_parts, update_row};
 use crate::dialect::DialectSpec;
 use crate::dialect::lookup;
-use crate::entity::{Entity, EntityMeta};
+use crate::entity::{ColType, Entity, EntityMeta};
 use crate::error::OrmError;
 use crate::query::Expr;
 use crate::query::sql::{Placeholders, render_where};
+use split::split_in_filters;
 
-// 测试分两个文件：合起来会顶过「每个源文件 < 500 行」的硬规则。
+mod split;
+
+// 测试分多个文件：合起来会顶过「每个源文件 < 500 行」的硬规则。
 #[cfg(test)]
 mod delete_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tx_tests;
 
 fn to_db(e: RdbmsError) -> OrmError {
     OrmError::Rdbms(e)
+}
+
+/// 批量写的事务边界：成功提交，失败回滚。`begin_transaction` 返回 `Ok(None)`
+/// 时不另开事务（调用方已在事务里，或假 executor 不支持）——直接跑。
+async fn settle<T>(tx: Transaction, res: Result<T, OrmError>) -> Result<T, OrmError> {
+    match res {
+        Ok(v) => {
+            tx.commit().await.map_err(to_db)?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// `to_values()` 吐出的列名必须在实体元数据里 —— 否则 `insert_parts` /
+/// `update_parts` 里的 `expect` 会 panic；这里是边界校验，返回可处理的错误。
+fn validate_known_columns<E: Entity>(row: &E) -> Result<(), OrmError> {
+    for (name, _) in row.to_values() {
+        if E::META.column(name).is_none() {
+            return Err(OrmError::UnknownColumn(name.to_string()));
+        }
+    }
+    Ok(())
 }
 
 /// 每块的行数 = 上限 / 每行参数数，**向下取整且至少为 1**。
@@ -71,6 +102,19 @@ where
     if entities.is_empty() {
         return Ok(0); // 空输入不发语句 —— 生成 `VALUES ` 是语法错误
     }
+    validate_known_columns(&entities[0])?;
+    let Some(tx) = db.begin_transaction().await.map_err(to_db)? else {
+        return insert_many_inner(db, entities).await;
+    };
+    let res = insert_many_inner(&tx, entities).await;
+    settle(tx, res).await
+}
+
+async fn insert_many_inner<E, X>(db: &X, entities: &[E]) -> Result<u64, OrmError>
+where
+    E: Entity,
+    X: SqlExecutor + ?Sized,
+{
     let spec = lookup(db.dialect());
     // 每行参数数 = 可插列数。用第一行推得，同一实体的各行列数一致。
     let (cols, _) = insert_parts(&entities[0]);
@@ -101,24 +145,35 @@ where
     E: Entity,
     X: SqlExecutor + ?Sized,
 {
+    let types: Vec<ColType> = cols
+        .iter()
+        .map(|c| {
+            E::META
+                .column(c)
+                .expect("insert_parts returned unknown column")
+                .ty
+        })
+        .collect();
     let mut params: Vec<Value> = Vec::with_capacity(cols.len() * rows.len());
     let mut tuples = Vec::with_capacity(rows.len());
     let mut n = 0usize;
     for r in rows {
+        validate_known_columns(r)?;
         let (row_cols, vals) = insert_parts(r);
-        // 列集来自第一行；某行的列数与它不一致时，参数会**整体错位**
+        // 列集来自第一行；某行的列名/顺序与它不一致时，参数会**整体错位**
         // （静默写到别的列上），所以这里宁可报错。
-        if row_cols.len() != cols.len() {
+        if row_cols != cols {
             return Err(to_db(RdbmsError::Database(
-                "to_values() returned a different column count for a later row".into(),
+                "to_values() returned different columns for a later row".into(),
             )));
         }
         let ph = vals
             .into_iter()
-            .map(|v| {
+            .enumerate()
+            .map(|(i, v)| {
                 n += 1;
                 params.push(v);
-                spec.placeholder(n)
+                spec.placeholder_typed(n, Some(types[i]))
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -155,8 +210,21 @@ where
     if entities.is_empty() {
         return Ok(0); // 空输入不发语句 —— `SET ` 后面什么都不剩是语法错误
     }
+    validate_known_columns(&entities[0])?;
+    let Some(tx) = db.begin_transaction().await.map_err(to_db)? else {
+        return update_many_inner(db, entities).await;
+    };
+    let res = update_many_inner(&tx, entities).await;
+    settle(tx, res).await
+}
+
+async fn update_many_inner<E, X>(db: &X, entities: &[E]) -> Result<u64, OrmError>
+where
+    E: Entity,
+    X: SqlExecutor + ?Sized,
+{
     let spec = lookup(db.dialect());
-    let first = update_row(&entities[0]);
+    let first = update_row(&entities[0])?;
     if first.set_cols.is_empty() {
         return Err(to_db(RdbmsError::Database(
             "entity has no updatable columns".into(),
@@ -180,6 +248,7 @@ where
             db,
             &first.set_cols,
             &where_extra,
+            &types_for_update::<E>(E::PK, &first.set_cols, &where_extra),
             &entities[start..start + size],
             spec,
         )
@@ -190,10 +259,24 @@ where
 }
 
 /// 一条多行 `UPDATE`（方言各有形状，见 `DialectSpec::update_many_stmt`）。
+/// `update_many_stmt` 的类型表顺序：主键、SET 列、WHERE 额外列。
+fn types_for_update<E: Entity>(
+    pk: &str,
+    set_cols: &[String],
+    where_extra: &[String],
+) -> Vec<ColType> {
+    std::iter::once(pk)
+        .chain(set_cols.iter().map(String::as_str))
+        .chain(where_extra.iter().map(String::as_str))
+        .map(|c| E::META.column(c).expect("unknown column").ty)
+        .collect()
+}
+
 async fn update_chunk<E, X>(
     db: &X,
     set_cols: &[String],
     where_extra: &[String],
+    types: &[ColType],
     rows: &[E],
     spec: &dyn DialectSpec,
 ) -> Result<u64, OrmError>
@@ -203,10 +286,11 @@ where
 {
     let mut params: Vec<Value> = Vec::with_capacity(rows.len() * (1 + set_cols.len() + 1));
     for r in rows {
-        let row = update_row(r);
-        if row.set_cols.len() != set_cols.len() {
+        validate_known_columns(r)?;
+        let row = update_row(r)?;
+        if row.set_cols != set_cols {
             return Err(to_db(RdbmsError::Database(
-                "to_values() returned a different column count for a later row".into(),
+                "to_values() returned different columns for a later row".into(),
             )));
         }
         // 顺序必须与 `update_many_aliases` 一致：主键、SET 列、WHERE 额外列。
@@ -220,13 +304,26 @@ where
             params.push(old.unwrap_or(Value::Null));
         }
     }
-    let sql = spec.update_many_stmt(E::TABLE, E::PK, set_cols, where_extra, rows.len());
+    let sql = spec.update_many_stmt(E::TABLE, E::PK, set_cols, where_extra, types, rows.len());
     db.execute_with(&sql, &params).await.map_err(to_db)
 }
 
 /// 单行 upsert（按主键）。方言各自用 `ON CONFLICT` / `ON DUPLICATE KEY` /
 /// `MERGE`。要批量导入用 [`insert_many`] —— 它不处理主键冲突。
 pub(crate) async fn upsert<E, X>(db: &X, e: &E) -> Result<u64, OrmError>
+where
+    E: Entity,
+    X: SqlExecutor + ?Sized,
+{
+    validate_known_columns(e)?;
+    let Some(tx) = db.begin_transaction().await.map_err(to_db)? else {
+        return upsert_inner(db, e).await;
+    };
+    let res = upsert_inner(&tx, e).await;
+    settle(tx, res).await
+}
+
+async fn upsert_inner<E, X>(db: &X, e: &E) -> Result<u64, OrmError>
 where
     E: Entity,
     X: SqlExecutor + ?Sized,
@@ -238,7 +335,16 @@ where
             "entity has no insertable columns".into(),
         )));
     }
-    let sql = spec.upsert(E::TABLE, &cols, E::PK, vals.len());
+    let types: Vec<ColType> = cols
+        .iter()
+        .map(|c| {
+            E::META
+                .column(c)
+                .expect("insert_parts returned unknown column")
+                .ty
+        })
+        .collect();
+    let sql = spec.upsert(E::TABLE, &cols, &types, E::PK, vals.len());
     db.execute_with(&sql, &vals).await.map_err(to_db)
 }
 
@@ -275,14 +381,34 @@ where
     let budget = spec
         .max_params_per_stmt()
         .saturating_sub(usize::from(soft.is_some()));
+    let chunks = split_in_filters(filters, budget)?;
 
+    let Some(tx) = db.begin_transaction().await.map_err(to_db)? else {
+        return delete_where_inner(db, meta, &chunks, soft, with_trashed, spec).await;
+    };
+    let res = delete_where_inner(&tx, meta, &chunks, soft, with_trashed, spec).await;
+    settle(tx, res).await
+}
+
+async fn delete_where_inner<X>(
+    db: &X,
+    meta: &'static EntityMeta,
+    chunks: &[Vec<Expr>],
+    soft: Option<&'static str>,
+    with_trashed: bool,
+    spec: &dyn DialectSpec,
+) -> Result<u64, OrmError>
+where
+    X: SqlExecutor + ?Sized,
+{
     let mut total = 0u64;
-    for chunk in split_in_filters(filters, budget) {
+    for chunk in chunks {
         let mut ph = Placeholders::new(spec);
         let mut params: Vec<Value> = Vec::new();
         let mut sql = match soft {
             Some(sd) => {
-                let p = ph.take();
+                let sd_ty = meta.column(sd).map(|c| c.ty);
+                let p = ph.take_typed(sd_ty);
                 params.push(crate::value::ColumnValue::to_json(&crate::crud::now()));
                 format!(
                     "UPDATE {} SET {} = {p}",
@@ -294,7 +420,7 @@ where
         };
         // 无条件可用时**报错而不是发一条无 WHERE 的语句**：那会删全表。
         // `Query<E, Filtered>` 的类型状态本该挡住这种调用，这里是第二道闸。
-        let Some(w) = render_where(meta, &chunk, with_trashed, spec, &mut ph, &mut params) else {
+        let Some(w) = render_where(meta, chunk, with_trashed, spec, &mut ph, &mut params) else {
             return Err(to_db(RdbmsError::Database(
                 "delete_where requires at least one filter".into(),
             )));
@@ -306,57 +432,4 @@ where
         total += db.execute_with(&sql, &params).await.map_err(to_db)?;
     }
     Ok(total)
-}
-
-/// 非 `In` 条件占用的参数个数（`Cmp` 一个，`Null` / `Raw` 零个）。
-fn fixed_param_cost(f: &Expr) -> usize {
-    match f {
-        Expr::Cmp { .. } => 1,
-        Expr::In { .. } | Expr::Null { .. } | Expr::Raw(_) => 0,
-    }
-}
-
-/// 把过滤条件切成若干组，每组做一条语句的参数总量不超 `budget`。
-///
-/// 非 In 条件在每条语句里都要**原样重复**（它们限定的是同一个集合），所以先从
-/// 预算里扣掉；剩下的按 In 的个数平分，每个 In 的取值按份额切片；最后做
-/// **笛卡尔积** —— 少一个组合就是少删一批数据，且不报错。
-fn split_in_filters(filters: &[Expr], budget: usize) -> Vec<Vec<Expr>> {
-    let ins: Vec<usize> = filters
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| matches!(f, Expr::In { .. }))
-        .map(|(i, _)| i)
-        .collect();
-    if ins.is_empty() {
-        return vec![filters.to_vec()];
-    }
-    let fixed: usize = filters.iter().map(fixed_param_cost).sum();
-    let share = (budget.saturating_sub(fixed) / ins.len()).max(1);
-
-    let mut out: Vec<Vec<Expr>> = vec![filters.to_vec()];
-    for &idx in &ins {
-        let Expr::In { values, .. } = &filters[idx] else {
-            unreachable!("ins only contains In filters")
-        };
-        // 空列表给**一个空块**而不是零块：零块会让笛卡尔积为空 → 一条语句都不发，
-        // 而 `IN ()` 的语义是恒假（`render_where` 渲染成 `1 = 0`），该发的还要发。
-        let slices: Vec<Vec<Value>> = if values.is_empty() {
-            vec![Vec::new()]
-        } else {
-            values.chunks(share).map(<[Value]>::to_vec).collect()
-        };
-        let mut next = Vec::with_capacity(out.len() * slices.len());
-        for base in &out {
-            for chunk in &slices {
-                let mut f = base.clone();
-                if let Expr::In { values, .. } = &mut f[idx] {
-                    *values = chunk.clone();
-                }
-                next.push(f);
-            }
-        }
-        out = next;
-    }
-    out
 }

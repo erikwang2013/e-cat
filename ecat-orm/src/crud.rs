@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::dialect::InsertPlan;
 use crate::dialect::lookup;
-use crate::entity::Entity;
+use crate::entity::{ColType, Entity};
 use crate::error::OrmError;
 use crate::query::Op;
 
@@ -127,7 +127,21 @@ where
 {
     let spec = lookup(db.dialect());
     let (cols, vals) = insert_parts(e);
-    let plan = spec.insert_plan(E::TABLE, &cols, E::PK, vals.len());
+    if cols.is_empty() {
+        return Err(to_db(RdbmsError::Database(
+            "entity has no insertable columns".into(),
+        )));
+    }
+    let types: Vec<ColType> = cols
+        .iter()
+        .map(|c| {
+            E::META
+                .column(c)
+                .expect("insert_parts returned unknown column")
+                .ty
+        })
+        .collect();
+    let plan = spec.insert_plan(E::TABLE, &cols, &types, E::PK, vals.len());
 
     match plan {
         InsertPlan::Single { sql } => {
@@ -188,7 +202,7 @@ pub(crate) struct UpdateRow {
 }
 
 /// 按 `update` 的规则生成一行的 SET 部件（含乐观锁的「SET 写新值」半边）。
-pub(crate) fn update_row<E: Entity>(e: &E) -> UpdateRow {
+pub(crate) fn update_row<E: Entity>(e: &E) -> Result<UpdateRow, OrmError> {
     let (set_cols, mut set_values) = update_parts(e);
 
     // 乐观锁：SET 写**新值**（旧值 + 1）、WHERE 比对**旧值** —— 于是「读-改-写」
@@ -198,16 +212,26 @@ pub(crate) fn update_row<E: Entity>(e: &E) -> UpdateRow {
     if let Some(vc) = E::META.flags.version
         && let Some(pos) = set_cols.iter().position(|c| c.as_str() == vc)
     {
-        let old = set_values[pos].as_i64().unwrap_or(0);
-        old_version = Some(set_values[pos].clone());
-        set_values[pos] = Value::from(old + 1);
+        let raw = &set_values[pos];
+        let old = raw.as_i64().ok_or_else(|| {
+            to_db(RdbmsError::Database(format!(
+                "version column `{vc}` must be an integer, got: {raw}"
+            )))
+        })?;
+        let next = old.checked_add(1).ok_or_else(|| {
+            to_db(RdbmsError::Database(format!(
+                "version column `{vc}` overflowed while incrementing {old}"
+            )))
+        })?;
+        old_version = Some(raw.clone());
+        set_values[pos] = Value::from(next);
     }
 
-    UpdateRow {
+    Ok(UpdateRow {
         set_cols,
         set_values,
         old_version,
-    }
+    })
 }
 
 /// 按主键整行更新。
@@ -222,27 +246,37 @@ where
     X: SqlExecutor + ?Sized,
 {
     let spec = lookup(db.dialect());
-    let row = update_row(e);
+    let row = update_row(e)?;
+    if row.set_cols.is_empty() {
+        return Err(to_db(RdbmsError::Database(
+            "entity has no updatable columns".into(),
+        )));
+    }
     let set = row
         .set_cols
         .iter()
         .enumerate()
-        .map(|(i, c)| format!("{} = {}", spec.quote(c), spec.placeholder(i + 1)))
+        .map(|(i, c)| {
+            let ty = E::META.column(c).map(|m| m.ty);
+            format!("{} = {}", spec.quote(c), spec.placeholder_typed(i + 1, ty))
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let mut vals = row.set_values;
 
+    let pk_ty = E::META.column(E::PK).map(|m| m.ty);
     let mut where_parts = vec![format!(
         "{} = {}",
         spec.quote(E::PK),
-        spec.placeholder(vals.len() + 1)
+        spec.placeholder_typed(vals.len() + 1, pk_ty)
     )];
     vals.push(e.pk_value());
     if let (Some(vc), Some(old)) = (E::META.flags.version, row.old_version) {
+        let vc_ty = E::META.column(vc).map(|m| m.ty);
         where_parts.push(format!(
             "{} = {}",
             spec.quote(vc),
-            spec.placeholder(vals.len() + 1)
+            spec.placeholder_typed(vals.len() + 1, vc_ty)
         ));
         vals.push(old);
     }
@@ -281,27 +315,31 @@ where
 
     // 一条 match 同时产出 SQL 与参数：分两次判断同一个 flag，改了一处漏另一处
     // 就是「参数与语句错位」—— 静默错值，不报错。
+    let pk_ty = E::META.column(E::PK).map(|m| m.ty);
     let (sql, params) = match E::META.flags.soft_delete {
-        Some(sd) => (
-            // `AND sd IS NULL`：重复删除同一行影响 0 行 → NotFound，
-            // 而不是把 deleted_at 覆盖成新时刻（那会让「何时删的」失真）。
-            format!(
-                "UPDATE {} SET {} = {} WHERE {} = {} AND {} IS NULL",
-                spec.quote(E::TABLE),
-                spec.quote(sd),
-                spec.placeholder(1),
-                spec.quote(E::PK),
-                spec.placeholder(2),
-                spec.quote(sd)
-            ),
-            vec![crate::value::ColumnValue::to_json(&now()), pk],
-        ),
+        Some(sd) => {
+            let sd_ty = E::META.column(sd).map(|m| m.ty);
+            (
+                // `AND sd IS NULL`：重复删除同一行影响 0 行 → NotFound，
+                // 而不是把 deleted_at 覆盖成新时刻（那会让「何时删的」失真）。
+                format!(
+                    "UPDATE {} SET {} = {} WHERE {} = {} AND {} IS NULL",
+                    spec.quote(E::TABLE),
+                    spec.quote(sd),
+                    spec.placeholder_typed(1, sd_ty),
+                    spec.quote(E::PK),
+                    spec.placeholder_typed(2, pk_ty),
+                    spec.quote(sd)
+                ),
+                vec![crate::value::ColumnValue::to_json(&now()), pk],
+            )
+        }
         None => (
             format!(
                 "DELETE FROM {} WHERE {} = {}",
                 spec.quote(E::TABLE),
                 spec.quote(E::PK),
-                spec.placeholder(1)
+                spec.placeholder_typed(1, pk_ty)
             ),
             vec![pk],
         ),
@@ -323,11 +361,12 @@ where
     K: Into<Value>,
 {
     let spec = lookup(db.dialect());
+    let pk_ty = E::META.column(E::PK).map(|m| m.ty);
     let sql = format!(
         "DELETE FROM {} WHERE {} = {}",
         spec.quote(E::TABLE),
         spec.quote(E::PK),
-        spec.placeholder(1)
+        spec.placeholder_typed(1, pk_ty)
     );
     let n = db.execute_with(&sql, &[pk.into()]).await.map_err(to_db)?;
     if n == 0 {

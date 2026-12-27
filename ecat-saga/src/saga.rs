@@ -1,12 +1,16 @@
 // Copyright (c) 2026 erik <erik@erik.xyz> — https://erik.xyz
 //! Saga 执行：顺序执行步骤，失败逆序补偿；状态每步落库，可 resume。
+//! 状态更新使用乐观并发（版本号 + owner 租约），同一 saga 同时只有一个执行者。
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::state::{SagaState, SagaStateStore, SagaStatus, StepStatus};
+
+const DEFAULT_LEASE: Duration = Duration::from_secs(300);
 
 #[async_trait]
 pub trait SagaStep: Send + Sync {
@@ -32,6 +36,12 @@ pub enum SagaError {
     NotFound { saga_id: String },
     #[error("saga `{saga_id}` is {status:?}; manual intervention required")]
     InvalidState { saga_id: String, status: SagaStatus },
+    #[error("duplicate saga step name `{name}`")]
+    DuplicateStep { name: String },
+    #[error("saga `{saga_id}` is owned by `{owner}`")]
+    Conflict { saga_id: String, owner: String },
+    #[error("saga `{saga_id}` state was modified concurrently; refusing to overwrite")]
+    ConcurrentModification { saga_id: String },
     #[error("saga state: {0}")]
     State(String),
     #[error("saga context: {0}")]
@@ -42,31 +52,56 @@ pub enum SagaError {
 pub struct Saga {
     steps: Vec<Arc<dyn SagaStep>>,
     store: Arc<dyn SagaStateStore>,
+    lease_timeout: Duration,
 }
 
 impl Saga {
     pub fn new(steps: Vec<Arc<dyn SagaStep>>, store: Arc<dyn SagaStateStore>) -> Self {
-        Self { steps, store }
+        Self {
+            steps,
+            store,
+            lease_timeout: DEFAULT_LEASE,
+        }
+    }
+
+    /// 执行权租约超时：持有者在超过该时间未落库更新后，resume 可接管。
+    /// shortcut: 长步骤执行期间不续租，步骤耗时可能超过 lease_timeout 时请调大该值。
+    pub fn with_lease_timeout(mut self, lease_timeout: Duration) -> Self {
+        self.lease_timeout = lease_timeout;
+        self
     }
 
     /// 首次运行；已处于终态时幂等返回 Ok，未完成则从持久化状态续跑。
     pub async fn run(&self, saga_id: &str, mut ctx: SagaContext) -> Result<(), SagaError> {
+        self.validate_steps()?;
         ctx.saga_id = saga_id.to_owned();
+        let owner = new_owner();
         if let Some(state) = self.store.load(saga_id).await? {
-            return self.continue_state(state).await;
+            return self.continue_state(state, &owner).await;
         }
         let state = SagaState {
             saga_id: saga_id.to_owned(),
             status: SagaStatus::Running,
             current_step: 0,
             context: encode_context(&ctx)?,
+            version: 0,
+            owner: Some(owner.clone()),
         };
-        self.store.save(&state).await?;
+        if !self.store.create(&state).await? {
+            // 并发 run 已创建：读取现有状态，由 owner/版本 CAS 决定冲突或幂等返回。
+            let existing = self
+                .store
+                .load(saga_id)
+                .await?
+                .ok_or_else(|| SagaError::State(format!("saga `{saga_id}` vanished")))?;
+            return self.continue_state(existing, &owner).await;
+        }
         self.forward(state, ctx).await
     }
 
-    /// 从持久化状态续跑；终态直接返回，`Failed` 需要人工处理。
+    /// 从持久化状态续跑；终态直接返回，`Compensating`/`Failed` 重试补偿。
     pub async fn resume(&self, saga_id: &str) -> Result<(), SagaError> {
+        self.validate_steps()?;
         let state = self
             .store
             .load(saga_id)
@@ -74,10 +109,11 @@ impl Saga {
             .ok_or_else(|| SagaError::NotFound {
                 saga_id: saga_id.to_owned(),
             })?;
-        self.continue_state(state).await
+        let owner = new_owner();
+        self.continue_state(state, &owner).await
     }
 
-    async fn continue_state(&self, state: SagaState) -> Result<(), SagaError> {
+    async fn continue_state(&self, mut state: SagaState, owner: &str) -> Result<(), SagaError> {
         if state.current_step > self.steps.len() {
             return Err(SagaError::State(format!(
                 "saga `{}` current_step {} exceeds {} steps",
@@ -86,13 +122,33 @@ impl Saga {
                 self.steps.len()
             )));
         }
+        if matches!(
+            state.status,
+            SagaStatus::Completed | SagaStatus::Compensated
+        ) {
+            return Ok(());
+        }
+        let expected = state.version;
+        if !self
+            .store
+            .claim(&state.saga_id, owner, expected, self.lease_timeout)
+            .await?
+        {
+            return Err(match state.owner.clone() {
+                Some(owner) => SagaError::Conflict {
+                    saga_id: state.saga_id.clone(),
+                    owner,
+                },
+                None => SagaError::ConcurrentModification {
+                    saga_id: state.saga_id.clone(),
+                },
+            });
+        }
+        state.version = expected + 1;
+        state.owner = Some(owner.to_owned());
         match state.status {
-            SagaStatus::Completed | SagaStatus::Compensated => Ok(()),
-            SagaStatus::Failed => Err(SagaError::InvalidState {
-                saga_id: state.saga_id,
-                status: state.status,
-            }),
-            SagaStatus::Compensating => {
+            // Failed 是旧版本补偿失败写入的状态，同样按补偿重试处理。
+            SagaStatus::Compensating | SagaStatus::Failed => {
                 let ctx = decode_context(&state)?;
                 let before = state.current_step;
                 self.compensate(state, ctx, before, None).await
@@ -101,6 +157,7 @@ impl Saga {
                 let ctx = decode_context(&state)?;
                 self.forward(state, ctx).await
             }
+            SagaStatus::Completed | SagaStatus::Compensated => unreachable!(),
         }
     }
 
@@ -117,7 +174,7 @@ impl Saga {
                         .await?;
                     state.current_step = index + 1;
                     state.context = encode_context(&ctx)?;
-                    self.store.save(&state).await?;
+                    self.save_state(&mut state).await?;
                 }
                 Err(error) => {
                     self.store
@@ -125,7 +182,7 @@ impl Saga {
                         .await?;
                     state.status = SagaStatus::Compensating;
                     state.context = encode_context(&ctx)?;
-                    self.store.save(&state).await?;
+                    self.save_state(&mut state).await?;
                     let cause = SagaError::StepFailed {
                         step: step.name().to_owned(),
                         message: error.to_string(),
@@ -135,12 +192,14 @@ impl Saga {
             }
         }
         state.status = SagaStatus::Completed;
+        state.owner = None;
         state.context = encode_context(&ctx)?;
-        self.store.save(&state).await?;
+        self.save_state(&mut state).await?;
         Ok(())
     }
 
-    /// 逆序补偿 `0..before` 中状态为 Done 的步骤；补偿失败即停，不重试。
+    /// 逆序补偿 `0..before` 中状态为 Done 的步骤；补偿失败时保持
+    /// `Compensating` 并释放 owner，resume 会重试失败的补偿步骤。
     async fn compensate(
         &self,
         mut state: SagaState,
@@ -154,18 +213,16 @@ impl Saga {
                 continue;
             }
             if let Err(error) = step.compensate(&mut ctx).await {
-                self.store
-                    .set_step(&state.saga_id, step.name(), StepStatus::Failed)
-                    .await?;
-                state.status = SagaStatus::Failed;
-                state.context = encode_context(&ctx)?;
-                self.store.save(&state).await?;
                 tracing::error!(
                     saga_id = %state.saga_id,
                     step = step.name(),
                     error = %error,
-                    "saga compensation failed"
+                    "saga compensation failed; resume can retry"
                 );
+                state.status = SagaStatus::Compensating;
+                state.owner = None;
+                state.context = encode_context(&ctx)?;
+                self.save_state(&mut state).await?;
                 return Err(SagaError::CompensationFailed {
                     step: step.name().to_owned(),
                     message: error.to_string(),
@@ -175,16 +232,54 @@ impl Saga {
                 .set_step(&state.saga_id, step.name(), StepStatus::Compensated)
                 .await?;
             state.context = encode_context(&ctx)?;
-            self.store.save(&state).await?;
+            self.save_state(&mut state).await?;
         }
         state.status = SagaStatus::Compensated;
+        state.owner = None;
         state.context = encode_context(&ctx)?;
-        self.store.save(&state).await?;
+        self.save_state(&mut state).await?;
         match cause {
             Some(cause) => Err(cause),
             None => Ok(()),
         }
     }
+
+    async fn save_state(&self, state: &mut SagaState) -> Result<(), SagaError> {
+        let expected = state.version;
+        if !self.store.save_if_version(state, expected).await? {
+            return Err(SagaError::ConcurrentModification {
+                saga_id: state.saga_id.clone(),
+            });
+        }
+        state.version = expected + 1;
+        Ok(())
+    }
+
+    fn validate_steps(&self) -> Result<(), SagaError> {
+        let mut seen = std::collections::HashSet::new();
+        for step in &self.steps {
+            if !seen.insert(step.name()) {
+                return Err(SagaError::DuplicateStep {
+                    name: step.name().to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn new_owner() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 fn encode_context(ctx: &SagaContext) -> Result<Value, SagaError> {

@@ -14,7 +14,7 @@ mod metrics;
 #[cfg(feature = "metrics")]
 pub use metrics::register_outbound_metrics;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Neo4jConfig {
     pub base_url: String,
     pub username: String,
@@ -42,6 +42,20 @@ pub struct Neo4jConfig {
     /// —— 默认无上限意味着并发无背压。上限由本 crate 的信号量实现，不是 reqwest 的旋钮。
     #[serde(default)]
     pub max_concurrency: Option<usize>,
+}
+
+impl std::fmt::Debug for Neo4jConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Neo4jConfig")
+            .field("base_url", &self.base_url)
+            .field("username", &self.username)
+            .field("password", &"***")
+            .field("tls", &self.tls)
+            .field("query_timeout_secs", &self.query_timeout_secs)
+            .field("breaker", &self.breaker)
+            .field("max_concurrency", &self.max_concurrency)
+            .finish()
+    }
 }
 
 pub struct Neo4jClient {
@@ -168,9 +182,28 @@ impl GraphClient for Neo4jClient {
                     resp.text().await.unwrap_or_default(),
                 ));
             }
-            resp.json()
-                .await
-                .map_err(|e| Error::new(ErrorCode::Internal, "neo4j", format!("neo4j parse: {e}")))
+            let value: serde_json::Value = resp.json().await.map_err(|e| {
+                Error::new(ErrorCode::Internal, "neo4j", format!("neo4j parse: {e}"))
+            })?;
+            // 旧事务端点语句失败仍返回 HTTP 200，错误放在顶层 `errors` 数组里。
+            if let Some(errors) = value.get("errors").and_then(|e| e.as_array())
+                && !errors.is_empty()
+            {
+                let details: Vec<String> = errors
+                    .iter()
+                    .map(|e| {
+                        let code = e.get("code").and_then(|c| c.as_str()).unwrap_or("unknown");
+                        let message = e.get("message").and_then(|m| m.as_str()).unwrap_or("");
+                        format!("{code}: {message}")
+                    })
+                    .collect();
+                return Err(Error::new(
+                    ErrorCode::Internal,
+                    "neo4j",
+                    format!("neo4j query error: {}", details.join("; ")),
+                ));
+            }
+            Ok(value)
         })
         .await
     }
@@ -312,5 +345,39 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("neo4j parse"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn execute_returns_err_on_http_200_errors_array() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let body = r#"{"results":[],"errors":[{"code":"Neo.ClientError.Statement.SyntaxError","message":"invalid syntax"}]}"#;
+        let base_url = spawn_mock(Arc::clone(&captured), 200, body).await;
+        let client = Neo4jClient::new(base_url, "neo4j", "secret");
+        let err = client
+            .execute("MATCH (", &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Neo.ClientError.Statement.SyntaxError"),
+            "got: {msg}"
+        );
+        assert!(msg.contains("invalid syntax"), "got: {msg}");
+    }
+
+    #[test]
+    fn config_debug_redacts_password() {
+        let cfg = Neo4jConfig {
+            base_url: "http://neo4j:7474".into(),
+            username: "neo4j".into(),
+            password: "super-secret-pw".into(),
+            tls: None,
+            query_timeout_secs: None,
+            breaker: None,
+            max_concurrency: None,
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-pw"), "got: {dbg}");
+        assert!(dbg.contains("***"), "got: {dbg}");
     }
 }

@@ -6,16 +6,17 @@ use std::time::Duration as StdDuration;
 use async_trait::async_trait;
 use ecat_data::{Dialect, RdbmsClient, Row, Shutdown};
 use serde_json::Value;
-use time::macros::format_description;
-use time::{Duration, OffsetDateTime, UtcOffset};
-use tracing::warn;
+use time::{Duration, OffsetDateTime};
 
+use crate::query::fmt_time;
 use crate::state::{ArchiveJobState, ArchivePhase};
 use crate::{ArchiveStateStore, TableTieringConfig, TieringConfig, TieringError, validate_ident};
 
 const LOCK_KEY: &str = "ecat-data-tiering:archive";
-// shortcut: 锁无续租，TTL 固定 300s；单次运行可能超过它时改成配置项。
+// 每个 chunk 与 DROP 前续租；shortcut: 单个 chunk 操作超过 TTL 时租约仍可能过期，
+// 需要后台心跳时再升级。
 const LOCK_TTL: StdDuration = StdDuration::from_secs(300);
+mod gate;
 mod pacer;
 
 pub use pacer::Pacer;
@@ -48,7 +49,7 @@ pub struct ArchiveReport {
     pub chunks: u64,
     pub rows: u64,
     pub dropped_partitions: u64,
-    /// 行数对账不通过而跳过的 `DROP PARTITION` 次数。
+    /// 内容/冷层对账不通过而跳过的 `DROP PARTITION` 次数。
     pub skipped_drops: u64,
     pub dry_run: bool,
     pub skipped: bool,
@@ -59,7 +60,7 @@ pub struct ArchiveJob {
     cold: Arc<dyn ColdSink>,
     state: ArchiveStateStore,
     config: TieringConfig,
-    lock: Option<Arc<dyn ecat_lock::DistributedLock>>,
+    lock: Option<Arc<dyn ecat_lock::FencedLock>>,
     run_timeout: StdDuration,
     pacer: Option<Arc<dyn Pacer>>,
 }
@@ -70,7 +71,7 @@ impl ArchiveJob {
         cold: Arc<dyn ColdSink>,
         state: ArchiveStateStore,
         config: TieringConfig,
-        lock: Option<Arc<dyn ecat_lock::DistributedLock>>,
+        lock: Option<Arc<dyn ecat_lock::FencedLock>>,
     ) -> Self {
         Self {
             hot,
@@ -116,6 +117,11 @@ impl ArchiveJob {
         if self.config.batch_size == 0 {
             return Err(TieringError::Config("batch_size must be > 0".into()));
         }
+        if !self.config.dry_run && self.lock.is_none() {
+            return Err(TieringError::State(
+                "non-dry-run archive requires a fenced lock".into(),
+            ));
+        }
         let mut report = ArchiveReport {
             dry_run: self.config.dry_run,
             ..ArchiveReport::default()
@@ -124,9 +130,9 @@ impl ArchiveJob {
             report.skipped = true;
             return Ok(report);
         }
-        let token = if let Some(lock) = &self.lock {
-            match lock.acquire(LOCK_KEY, LOCK_TTL).await {
-                Ok(Some(token)) => Some(token),
+        let guard = if let Some(lock) = &self.lock {
+            match lock.acquire_fenced(LOCK_KEY, LOCK_TTL).await {
+                Ok(Some(guard)) => Some(guard),
                 Ok(None) => {
                     report.skipped = true;
                     return Ok(report);
@@ -144,10 +150,12 @@ impl ArchiveJob {
             .pacer
             .clone()
             .unwrap_or_else(|| Arc::new(MonotonicPacer::default()));
-        let result = self.archive_tables(&mut report, &*pacer).await;
-        if let (Some(lock), Some(token)) = (&self.lock, &token) {
+        let result = self
+            .archive_tables(&mut report, &*pacer, guard.as_ref())
+            .await;
+        if let (Some(lock), Some(guard)) = (&self.lock, &guard) {
             // 释放失败不影响已完成的工作；锁会按 TTL 自行过期。
-            let _ = lock.release(LOCK_KEY, token).await;
+            let _ = lock.release(LOCK_KEY, &guard.token).await;
         }
         result?;
         Ok(report)
@@ -157,6 +165,7 @@ impl ArchiveJob {
         &self,
         report: &mut ArchiveReport,
         pacer: &dyn Pacer,
+        guard: Option<&ecat_lock::FenceGuard>,
     ) -> Result<(), TieringError> {
         for table in &self.config.tables {
             validate_ident(&table.name)?;
@@ -168,7 +177,7 @@ impl ArchiveJob {
                 if self.hot_rows(table, &partition).await? > 0 {
                     continue;
                 }
-                self.archive_partition(table, &partition, report, pacer)
+                self.archive_partition(table, &partition, report, pacer, guard)
                     .await?;
             }
         }
@@ -228,19 +237,20 @@ impl ArchiveJob {
         partition: &str,
         report: &mut ArchiveReport,
         pacer: &dyn Pacer,
+        guard: Option<&ecat_lock::FenceGuard>,
     ) -> Result<(), TieringError> {
         let mut cursor = i64::MIN;
         let mut chunk = 0u64;
         let mut all_verified = true;
         let mut verified_at: Option<OffsetDateTime> = None;
         let mut copied_any = false;
-        let mut archived_rows = 0u64;
         // 只有「读到空 chunk」才算走完；预算到点中断时不得 drop。
         let mut complete = false;
         loop {
             if pacer.elapsed() >= self.run_timeout {
                 break;
             }
+            self.renew_lock(guard).await?;
             let state = self.state.load(&table.name, partition, chunk).await?;
             if let Some(state) = &state {
                 match state.phase {
@@ -251,7 +261,6 @@ impl ArchiveJob {
                             Some(t) => t.max(state.updated_at),
                             None => state.updated_at,
                         });
-                        archived_rows = archived_rows.saturating_add(state.rows);
                         copied_any = true;
                         cursor = state.high_id;
                         chunk += 1;
@@ -287,7 +296,6 @@ impl ArchiveJob {
                         } else {
                             all_verified = false;
                         }
-                        archived_rows = archived_rows.saturating_add(state.rows);
                         copied_any = true;
                         cursor = state.high_id;
                         chunk += 1;
@@ -313,9 +321,9 @@ impl ArchiveJob {
                 .write_chunk(&table.name, partition, chunk, &rows)
                 .await?;
             if state.is_none() {
-                // `upsert` 只播种新行；已有行只经 `advance` 迁移（不得复活 Dropped）。
+                // 条件播种：并发/重试时不得把 Verified/Dropped 覆盖回 Pending。
                 self.state
-                    .upsert(&ArchiveJobState {
+                    .seed(&ArchiveJobState {
                         table: table.name.clone(),
                         partition: partition.into(),
                         chunk,
@@ -349,7 +357,6 @@ impl ArchiveJob {
             } else {
                 all_verified = false;
             }
-            archived_rows = archived_rows.saturating_add(rows.len() as u64);
             report.chunks += 1;
             report.rows += rows.len() as u64;
             copied_any = true;
@@ -370,16 +377,24 @@ impl ArchiveJob {
             && table.filter.is_none()
             && !self.config.dry_run
             && self.retention_passed(verified_at);
-        // 走查后新增/回填的行会落在游标之外：行数对不上就不 drop。
+        // 走查后新增/回填/原地更新都会让内容对账失败：不一致就不 drop。
         if droppable
-            && !self
-                .row_count_matches(&table.name, partition, archived_rows)
-                .await?
+            && !gate::check_pre_drop(
+                &*self.hot,
+                &*self.cold,
+                &self.state,
+                &table.name,
+                &table.id_col,
+                partition,
+                chunk,
+            )
+            .await?
         {
             report.skipped_drops += 1;
             return Ok(());
         }
         if droppable {
+            self.renew_lock(guard).await?;
             self.drop_partition(&table.name, partition).await?;
             for n in 0..chunk {
                 self.state
@@ -412,33 +427,6 @@ impl ArchiveJob {
         Ok(self.hot.query_with(&sql, &params).await?)
     }
 
-    /// 分区实际行数必须等于已归档 chunk 的 `rows` 之和；不等说明有行落在游标之外。
-    async fn row_count_matches(
-        &self,
-        table: &str,
-        partition: &str,
-        archived_rows: u64,
-    ) -> Result<bool, TieringError> {
-        let sql = format!("SELECT COUNT(*) AS total_rows FROM `{table}` PARTITION (`{partition}`)");
-        let rows = self.hot.query_with(&sql, &[]).await?;
-        let actual = rows
-            .first()
-            .and_then(|row| row.get("total_rows"))
-            .and_then(Value::as_i64)
-            .ok_or_else(|| TieringError::State("total_rows query returned no count".into()))?;
-        let matches = u64::try_from(actual).ok() == Some(archived_rows);
-        if !matches {
-            warn!(
-                table,
-                partition,
-                archived_rows,
-                actual_rows = actual,
-                "partition row count changed during archive; skipping DROP PARTITION"
-            );
-        }
-        Ok(matches)
-    }
-
     async fn drop_partition(&self, table: &str, partition: &str) -> Result<(), TieringError> {
         validate_ident(table)?;
         validate_ident(partition)?;
@@ -447,6 +435,15 @@ impl ArchiveJob {
                 "ALTER TABLE `{table}` DROP PARTITION `{partition}`"
             ))
             .await?;
+        Ok(())
+    }
+
+    async fn renew_lock(&self, guard: Option<&ecat_lock::FenceGuard>) -> Result<(), TieringError> {
+        if let (Some(lock), Some(guard)) = (&self.lock, guard) {
+            lock.renew(LOCK_KEY, &guard.token, LOCK_TTL)
+                .await
+                .map_err(|e| TieringError::State(format!("archive lock renewal failed: {e}")))?;
+        }
         Ok(())
     }
 
@@ -483,14 +480,6 @@ fn id_bounds(rows: &[Row], id_col: &str) -> Result<Option<(i64, i64)>, TieringEr
         });
     }
     Ok(bounds)
-}
-
-fn fmt_time(ts: OffsetDateTime) -> Result<String, TieringError> {
-    ts.to_offset(UtcOffset::UTC)
-        .format(format_description!(
-            "[year]-[month]-[day] [hour]:[minute]:[second]"
-        ))
-        .map_err(|e| TieringError::State(format!("failed to format cutoff: {e}")))
 }
 
 #[cfg(test)]

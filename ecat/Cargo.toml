@@ -32,6 +32,7 @@ events = ["dep:ecat-events"]
 #     | grep -c 'ecat-data-redis feature "metrics"'      # 期望 1（只开 redis 时为 0）
 metrics = [
     "dep:ecat-metrics",
+    "ecat-transport-http?/metrics",
     "ecat-data-redis?/metrics",
     "ecat-data-mssql?/metrics",
 ]
@@ -77,7 +78,7 @@ ecat-data-2pc = { version = "10.0.0", path = "../ecat-data-2pc", optional = true
 # worker hook 的 Shutdown 类型来自 ecat-data；默认不引入。
 ecat-data = { version = "10.0.0", path = "../ecat-data", optional = true }
 serde = { workspace = true }
-tokio = { workspace = true, features = ["rt", "macros", "signal", "sync"] }
+tokio = { workspace = true, features = ["rt", "macros", "signal", "sync", "time"] }
 tracing.workspace = true
 async-trait.workspace = true
 

@@ -20,9 +20,16 @@ const MAX_TIMESTAMP: i64 = (1 << 41) - 1;
 const STATE_UNSET: u64 = u64::MAX;
 
 /// Snowflake 生成器；`next_id` 线程安全，时钟可注入以便测试。
+///
+/// `worker_id` 必须由部署方在同一集群内为每个进程唯一分配（例如来自部署配置/
+/// 实例编号）；本类型无法在本地校验跨进程唯一性，两个进程共用 worker id 会在
+/// 同一毫秒产生重复 id。进程重启后首次 `next_id` 会等待时钟越过构造毫秒，
+/// 避免与重启前同一毫秒已发出的序列号冲突。
 pub struct Snowflake {
     worker_id: u64,
     epoch_ms: i64,
+    /// 构造时刻（相对 epoch 的毫秒）；首次发号必须严格越过它。
+    start_ms: i64,
     clock: Box<dyn Fn() -> i64 + Send + Sync>,
     /// `(相对毫秒 << 12) | 最近发出的序列`：毫秒与序列必须由同一个原子发布，
     /// 否则换毫秒时别的线程可能读到尚未重置的序列而重号。
@@ -46,9 +53,11 @@ impl Snowflake {
         }
         let epoch_ms = i64::try_from(epoch.unix_timestamp_nanos().div_euclid(1_000_000))
             .map_err(|_| ShardError::IdOutOfRange)?;
+        let start_ms = clock() - epoch_ms;
         Ok(Self {
             worker_id,
             epoch_ms,
+            start_ms,
             clock: Box::new(clock),
             state: AtomicU64::new(STATE_UNSET),
         })
@@ -61,6 +70,11 @@ impl Snowflake {
             // 不会被上提到 load 之前），因此下面的回拨判断不会把并发推进误判成回拨。
             let state = self.state.load(Ordering::Acquire);
             let now = (self.clock)() - self.epoch_ms;
+            if state == STATE_UNSET && now <= self.start_ms {
+                // 首次发号越过构造毫秒：上一进程可能在同一毫秒已发出序列号。
+                // 注入不前进的时钟会在此自旋。
+                continue;
+            }
             let last_ms = if state == STATE_UNSET {
                 None
             } else {

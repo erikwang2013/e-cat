@@ -103,7 +103,12 @@ fn no_redirect_client(tls: &Option<TlsClientConfig>) -> Result<reqwest::Client, 
 }
 
 fn io_error(op: &str, e: reqwest::Error) -> Error {
-    Error::new(ErrorCode::Internal, "hadoop", format!("hadoop {op}: {e}"))
+    // URL 查询串里有 `delegation=` token（以及 `user.name`）；错误信息不能带 URL。
+    Error::new(
+        ErrorCode::Internal,
+        "hadoop",
+        format!("hadoop {op}: {}", e.without_url()),
+    )
 }
 
 fn http_error(op: &str, status: reqwest::StatusCode, body: String) -> Error {
@@ -272,7 +277,8 @@ impl StorageClient for HadoopClient {
         let path = Self::object_path(bucket, key)?;
         let url = self.url(&path, &[("op", "CREATE"), ("overwrite", "true")]);
         self.guarded(async {
-            // 第一跳：不带 body。307 → Location；直接 201 也接受。
+            // 第一跳：不带 body。307 → Location；201 也可能带 Location（header
+            // 或 JSON body 里的 Location），此时仍须第二跳才真正写入。
             let resp = self
                 .client
                 .put(url)
@@ -285,7 +291,27 @@ impl StorageClient for HadoopClient {
             {
                 location_header(&resp)?
             } else if status == reqwest::StatusCode::CREATED {
-                return Ok(());
+                if let Some(loc) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+                {
+                    loc
+                } else {
+                    let body = resp.bytes().await.map_err(|e| io_error("put", e))?;
+                    let loc = serde_json::from_slice::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("Location")
+                                .and_then(|l| l.as_str())
+                                .map(str::to_owned)
+                        });
+                    match loc {
+                        Some(loc) => loc,
+                        None => return Ok(()),
+                    }
+                }
             } else if status.is_success() {
                 let body: serde_json::Value = resp.json().await.map_err(|e| io_error("put", e))?;
                 json_location(&body)?

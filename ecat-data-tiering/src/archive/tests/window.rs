@@ -22,7 +22,7 @@ async fn archive_skips_outside_window() {
         config,
         FakeHot::new(&["p2026_01"], vec![event_row(1)]),
         cold.clone(),
-        None,
+        Some(FakeLock::new(false)),
     )
     .await;
 
@@ -43,7 +43,7 @@ async fn archive_runs_inside_window() {
         config,
         FakeHot::new(&["p2026_01"], vec![event_row(1)]),
         cold.clone(),
-        None,
+        Some(FakeLock::new(false)),
     )
     .await;
 

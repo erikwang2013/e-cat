@@ -55,7 +55,7 @@ impl ApiStyle {
 }
 
 /// DolphinScheduler 适配器配置。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct DolphinSchedulerConfig {
     #[serde(flatten)]
     pub http: WorkflowHttpConfig,
@@ -71,6 +71,24 @@ pub struct DolphinSchedulerConfig {
     /// `"workflow"`（默认，3.3+）或 `"legacy"`（3.2-）。
     #[serde(default)]
     pub api_style: Option<String>,
+    /// `scheduleTime` 的时区偏移（整小时，默认 0 = UTC）。
+    /// DS 按 JVM 本地时区解析无时区的 `yyyy-MM-dd HH:mm:ss`；服务器不在 UTC
+    /// 时必须设置（如东八区 `8`），否则触发时间会偏移。
+    #[serde(default)]
+    pub timezone_offset_hours: i32,
+}
+
+impl std::fmt::Debug for DolphinSchedulerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DolphinSchedulerConfig")
+            .field("http", &self.http)
+            .field("project_code", &self.project_code)
+            .field("token", &self.token.as_ref().map(|_| "***"))
+            .field("tenant_code", &self.tenant_code)
+            .field("api_style", &self.api_style)
+            .field("timezone_offset_hours", &self.timezone_offset_hours)
+            .finish()
+    }
 }
 
 /// 逐实例持有出站外壳的 DolphinScheduler 客户端。
@@ -80,6 +98,7 @@ pub struct DolphinSchedulerClient {
     token: Option<String>,
     tenant_code: Option<String>,
     api_style: ApiStyle,
+    timezone_offset_hours: i32,
 }
 
 /// DS 统一响应包：业务错误是 HTTP 200 + `code != 0`。
@@ -100,6 +119,12 @@ impl DolphinSchedulerClient {
                 "DolphinScheduler project_code must be positive".to_string(),
             ));
         }
+        if !(-23..=23).contains(&cfg.timezone_offset_hours) {
+            return Err(WorkflowError::Config(format!(
+                "DolphinScheduler timezone_offset_hours must be in -23..=23, got {}",
+                cfg.timezone_offset_hours
+            )));
+        }
         let api_style = ApiStyle::parse(cfg.api_style.as_deref().unwrap_or("workflow"))?;
         // 配置字段优先于通用 headers，避免同一个头出现两个值。
         if cfg.token.is_some() {
@@ -113,6 +138,7 @@ impl DolphinSchedulerClient {
             token: cfg.token,
             tenant_code: cfg.tenant_code,
             api_style,
+            timezone_offset_hours: cfg.timezone_offset_hours,
         })
     }
 
@@ -148,7 +174,10 @@ impl DolphinSchedulerClient {
     ) -> Vec<(&'static str, String)> {
         let mut form = vec![
             (definition_field, definition.to_string()),
-            ("scheduleTime", now_schedule_time()),
+            (
+                "scheduleTime",
+                now_schedule_time(self.timezone_offset_hours),
+            ),
             ("failureStrategy", "CONTINUE".to_string()),
             ("warningType", "NONE".to_string()),
         ];

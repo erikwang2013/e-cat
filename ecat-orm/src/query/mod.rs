@@ -12,6 +12,8 @@ pub(crate) mod sql;
 #[cfg(test)]
 mod builder_tests;
 #[cfg(test)]
+mod cast_tests;
+#[cfg(test)]
 mod delete_tests;
 #[cfg(test)]
 mod sql_tests;
@@ -197,16 +199,26 @@ impl<E: Entity, S> Query<E, S> {
     ) -> Result<Query<E, Filtered>, OrmError> {
         self.check_column(column)?;
         let value = value.into();
-        let expr = match op {
-            Op::IsNull => Expr::Null {
+        let expr = match (op, value) {
+            // `= NULL` / `<> NULL` 在 SQL 里恒为 UNKNOWN，匹配不到任何行；
+            // 必须翻译成 IS NULL / IS NOT NULL。
+            (Op::Eq, Value::Null) => Expr::Null {
                 column: column.into(),
                 negated: false,
             },
-            Op::NotNull => Expr::Null {
+            (Op::Ne, Value::Null) => Expr::Null {
                 column: column.into(),
                 negated: true,
             },
-            Op::In | Op::NotIn => {
+            (Op::IsNull, _) => Expr::Null {
+                column: column.into(),
+                negated: false,
+            },
+            (Op::NotNull, _) => Expr::Null {
+                column: column.into(),
+                negated: true,
+            },
+            (Op::In | Op::NotIn, value) => {
                 let arr = value.as_array().ok_or_else(|| {
                     OrmError::Rdbms(ecat_data::RdbmsError::Database(format!(
                         "`{}` requires an array value, got: {value}",
@@ -219,7 +231,7 @@ impl<E: Entity, S> Query<E, S> {
                     negated: op == Op::NotIn,
                 }
             }
-            _ => Expr::Cmp {
+            (op, value) => Expr::Cmp {
                 column: column.into(),
                 op,
                 value,

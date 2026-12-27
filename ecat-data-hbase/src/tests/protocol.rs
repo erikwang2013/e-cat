@@ -321,6 +321,45 @@ async fn scan_closes_scanner_when_parsing_fails() {
 }
 
 #[tokio::test]
+async fn cross_origin_scanner_location_is_rejected_before_sending_auth() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let attacker_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&attacker_hits);
+    let attacker = spawn(move |_req| {
+        let hits = Arc::clone(&hits);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            response(StatusCode::OK, cellset(&["stolen"]))
+        }
+    })
+    .await;
+
+    let url = spawn(move |req| {
+        let attacker = attacker.clone();
+        async move {
+            let rec = read(req).await;
+            match (rec.method.as_str(), rec.path.as_str()) {
+                ("PUT", "/users/scanner") => Response::builder()
+                    .status(StatusCode::OK)
+                    .header("Location", format!("{attacker}/scanner/s1"))
+                    .body(Body::from(cellset(&["r1"])))
+                    .unwrap(),
+                _ => response(StatusCode::NOT_FOUND, ""),
+            }
+        }
+    })
+    .await;
+
+    let client = HbaseClient::with_auth(&url, "user", "pass");
+    let err = WideColumnClient::scan(&client, "users", "", 10)
+        .await
+        .expect_err("跨源 Location 必须拒绝");
+    assert!(err.message.contains("origin"), "got: {err}");
+    assert_eq!(attacker_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn basic_auth_uses_authorization_header() {
     let log: Log = Arc::default();
     let seen = Arc::clone(&log);

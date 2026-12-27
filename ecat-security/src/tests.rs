@@ -78,8 +78,8 @@ async fn body_layer_blocks_attack_in_body() {
         .uri("/submit")
         .body(axum::body::Body::from("<script>alert('xss')</script>"))
         .unwrap();
-    let result = svc.oneshot(req).await;
-    assert!(matches!(result, Err(SecurityError::AttackBlocked(_))));
+    let resp = svc.oneshot(req).await.expect("blocked as response");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -97,8 +97,8 @@ async fn body_over_limit_maps_to_413() {
         .uri("/submit")
         .body(axum::body::Body::from("x".repeat(64)))
         .unwrap();
-    let result = svc.oneshot(req).await;
-    assert!(matches!(result, Err(SecurityError::BodyTooLarge)));
+    let resp = svc.oneshot(req).await.expect("413 as response");
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(
         SecurityError::BodyTooLarge.to_http_status(),
         StatusCode::PAYLOAD_TOO_LARGE
@@ -155,7 +155,7 @@ fn request_parts_include_uri_and_headers() {
     let parts = request_parts(&req);
     assert_eq!(
         parts,
-        vec!["/search?q=abc".to_string(), "val-1".to_string()]
+        vec!["/search?q=abc".to_string(), "x-custom: val-1".to_string()]
     );
 }
 
@@ -184,9 +184,9 @@ fn request_parts_percent_decode_uri_only() {
         .body(())
         .unwrap();
     let parts = request_parts(&req);
-    // URI 解码后进入扫描列表；header 原样保留（header 无编码层）
+    // URI 解码后进入扫描列表；header 以 "name: value" 形式原样保留（header 无编码层）
     assert_eq!(parts[0], "/search?q=SELECT * FROM users");
-    assert_eq!(parts[1], "val%201");
+    assert_eq!(parts[1], "x-custom: val%201");
 }
 
 #[tokio::test]

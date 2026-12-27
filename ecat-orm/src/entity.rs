@@ -72,6 +72,11 @@ pub struct RelationMeta {
     pub target_table: &'static str,
     pub foreign_key: &'static str,
     pub local_key: &'static str,
+    /// 目标实体的软删除列（目标声明了 `soft_delete` 时）；预加载会追加
+    /// `<col> IS NULL`，不把已软删的目标当关联行。
+    pub target_soft_delete: Option<&'static str>,
+    /// 目标实体的主键列；单值关联按它排序，保证取第一行是确定的。
+    pub target_pk: &'static str,
 }
 
 /// 实体元数据。**必须 const 可构造** —— 因此列/关联是 `&'static [..]`，不是 `Vec`。
@@ -461,6 +466,8 @@ mod tests {
             target_table: "posts",
             foreign_key: "user_id",
             local_key: "id",
+            target_soft_delete: None,
+            target_pk: "id",
         }];
         static META: EntityMeta = EntityMeta {
             table: "users",

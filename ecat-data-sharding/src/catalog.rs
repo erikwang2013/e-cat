@@ -9,13 +9,13 @@ use serde_json::Value;
 mod tests;
 
 /// 分片目录；整个 `sharding:` 配置的表拓扑。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ShardCatalog {
     pub tables: Vec<ShardTable>,
 }
 
 /// 单表的分片方式与端点。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ShardTable {
     pub name: String,
     /// 分片键列名。
@@ -27,7 +27,7 @@ pub struct ShardTable {
 }
 
 /// 一个分片端点；`url` 只在 `Client` 模式使用。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ShardEndpoint {
     pub name: String,
     #[serde(default)]
@@ -35,7 +35,7 @@ pub struct ShardEndpoint {
 }
 
 /// 分片算法。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShardAlgorithm {
     /// 取模分片。哈希必须与代理侧配置的算法逐字节一致；代理若用 Java
