@@ -81,17 +81,23 @@ impl ShardRouter {
         table: &str,
         key: &Value,
     ) -> Result<(String, KeyedClient), ShardError> {
-        let (shard_name, client) = {
+        let (shard_name, physical_table, client) = {
             let catalog = self.read_catalog();
+            let shard_table = catalog.table(table)?;
             // `shard_for` 已按 `shards.len()` 校验过算法，下标必在界内。
             let index = catalog.shard_for(table, key)?;
-            let shard_name = catalog.table(table)?.shards[index].name.clone();
+            let shard = &shard_table.shards[index];
+            let shard_name = shard.name.clone();
+            let physical_table = shard.physical_table.clone();
             let client = self.clients.get(&shard_name).ok_or_else(|| {
                 // 构造/热更新时已保证端点有客户端；这里只防目录与客户端表被拆开改坏。
                 ShardError::Config(format!("shard `{shard_name}` has no client"))
             })?;
-            (shard_name, Arc::clone(client))
+            (shard_name, physical_table, Arc::clone(client))
         };
-        Ok((shard_name, KeyedClient::new(client, table.to_owned())))
+        Ok((
+            shard_name,
+            KeyedClient::new(client, table.to_owned(), physical_table),
+        ))
     }
 }

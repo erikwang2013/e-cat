@@ -6,7 +6,7 @@ use crate::config::{ShardingConfig, ShardingMode};
 #[cfg(test)]
 mod tests;
 
-/// 校验代理模式配置：仅 `Proxy`、目录非空、端点不带逐分片 `url`；
+/// 校验代理模式配置：仅 `Proxy`、目录非空、端点不带逐分片 `url` / `physical_table`；
 /// 目录与 `url` 规则委托给 [`ShardingConfig::validate`]，不在此处重写。
 pub fn validate_proxy(cfg: &ShardingConfig) -> Result<(), ShardError> {
     if !matches!(cfg.mode, ShardingMode::Proxy) {

@@ -17,6 +17,9 @@ tokio = { workspace = true, features = ["sync", "rt", "time"] }
 async-trait.workspace = true
 http.workspace = true
 axum.workspace = true
+bytes.workspace = true
+futures-core.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tower-http = { workspace = true, optional = true, features = ["cors"] }
 redis = { version = "0.27", optional = true, features = ["tokio-comp", "aio"] }
@@ -26,4 +29,4 @@ cors = ["dep:tower-http"]
 redis = ["dep:redis"]
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "net", "io-util"] }

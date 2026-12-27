@@ -1,6 +1,7 @@
 // Copyright (c) 2026 erik <erik@erik.xyz> — https://erik.xyz
 //! Saga 状态存储：内存实现与 SQL（SQLite/MySQL/PostgreSQL）实现。
-//! 所有状态更新都带版本号（乐观并发），执行权通过 `owner` + 租约认领。
+//! 所有状态更新都带版本号（乐观并发），执行权通过 `owner` + 租约认领；
+//! 执行期间由心跳调用 [`SagaStateStore::renew_claim`] 续租（仅刷新 `updated_at`）。
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -112,6 +113,9 @@ pub trait SagaStateStore: Send + Sync {
         expected_version: u64,
         lease_timeout: Duration,
     ) -> Result<bool, SagaError>;
+    /// 续租：仅当当前 owner 匹配时刷新 `updated_at`，绝不改变 `version`
+    /// （避免破坏执行中的 `save_if_version` CAS）；返回是否匹配到记录。
+    async fn renew_claim(&self, saga_id: &str, owner: &str) -> Result<bool, SagaError>;
     async fn step_status(&self, saga_id: &str, step: &str) -> Result<StepStatus, SagaError>;
     async fn set_step(
         &self,
@@ -208,6 +212,21 @@ impl SagaStateStore for MemorySagaStateStore {
         existing.owner = Some(owner.to_owned());
         existing.version = expected_version + 1;
         inner.updated_at.insert(saga_id.to_owned(), now);
+        Ok(true)
+    }
+
+    async fn renew_claim(&self, saga_id: &str, owner: &str) -> Result<bool, SagaError> {
+        let mut inner = self.inner.lock().await;
+        let matches = inner
+            .states
+            .get(saga_id)
+            .is_some_and(|state| state.owner.as_deref() == Some(owner));
+        if !matches {
+            return Ok(false);
+        }
+        inner
+            .updated_at
+            .insert(saga_id.to_owned(), OffsetDateTime::now_utc());
         Ok(true)
     }
 

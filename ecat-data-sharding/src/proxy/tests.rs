@@ -8,6 +8,7 @@ fn endpoint(name: &str, url: Option<&str>) -> ShardEndpoint {
     ShardEndpoint {
         name: name.to_owned(),
         url: url.map(str::to_owned),
+        physical_table: None,
     }
 }
 
@@ -57,6 +58,21 @@ fn proxy_rejects_per_shard_urls() {
         vec![single_table(Some("mysql://s0/users"))],
     );
     assert!(matches!(validate_proxy(&proxy), Err(ShardError::Config(_))));
+}
+
+#[test]
+fn proxy_rejects_per_shard_physical_table() {
+    let mut users = single_table(None);
+    users.shards[0].physical_table = Some("users_0".to_owned());
+    let proxy = config(ShardingMode::Proxy, vec![users.clone()]);
+    assert!(matches!(validate_proxy(&proxy), Err(ShardError::Config(_))));
+    assert!(matches!(proxy.validate(), Err(ShardError::Config(_))));
+
+    // 正向对照：client 模式允许物理表覆盖。
+    let mut client_users = single_table(Some("mysql://s0/users"));
+    client_users.shards[0].physical_table = Some("users_0".to_owned());
+    let client = config(ShardingMode::Client, vec![client_users]);
+    assert_eq!(client.validate(), Ok(()));
 }
 
 #[test]

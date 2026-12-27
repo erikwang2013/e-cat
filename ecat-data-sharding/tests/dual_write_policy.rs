@@ -61,6 +61,7 @@ fn one_shard_catalog(name: &str) -> ShardCatalog {
             shards: vec![ShardEndpoint {
                 name: name.into(),
                 url: None,
+                physical_table: None,
             }],
         }],
     }

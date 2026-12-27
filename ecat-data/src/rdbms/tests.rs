@@ -377,3 +377,114 @@ fn failed_commit_reports_error_and_does_not_warn_as_leak() {
         "提交失败后 Drop 不得再告警"
     );
 }
+
+/// 模拟「语句超时」的 inner：execute 返回 Timeout；Drop 递增 `dropped`，
+/// 用来证明超时后底层事务对象已被立即丢弃（驱动据此排队回滚）。
+struct TimeoutInner {
+    dropped: Arc<AtomicUsize>,
+}
+
+impl Drop for TimeoutInner {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl TransactionInner for TimeoutInner {
+    async fn execute(&mut self, _sql: &str) -> Result<u64, RdbmsError> {
+        Err(RdbmsError::Timeout("statement timed out".into()))
+    }
+    async fn query(&mut self, _sql: &str) -> Result<Vec<Row>, RdbmsError> {
+        Ok(vec![])
+    }
+    async fn execute_with(
+        &mut self,
+        _sql: &str,
+        _p: &[serde_json::Value],
+    ) -> Result<u64, RdbmsError> {
+        Ok(0)
+    }
+    async fn query_with(
+        &mut self,
+        _sql: &str,
+        _p: &[serde_json::Value],
+    ) -> Result<Vec<Row>, RdbmsError> {
+        Ok(vec![])
+    }
+    fn dialect(&self) -> Dialect {
+        Dialect::Sqlite
+    }
+    async fn commit(&mut self) -> Result<(), RdbmsError> {
+        panic!("poisoned transaction must not reach inner commit")
+    }
+    async fn rollback(&mut self) -> Result<(), RdbmsError> {
+        panic!("poisoned transaction must not reach inner rollback")
+    }
+}
+
+#[tokio::test]
+async fn timeout_poisons_transaction_and_commit_cannot_succeed() {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let tx = Transaction::with_inner(Box::new(TimeoutInner {
+        dropped: dropped.clone(),
+    }));
+    let err = tx.execute("UPDATE t SET x = 1").await.unwrap_err();
+    assert!(matches!(err, RdbmsError::Timeout(_)), "got: {err:?}");
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "超时后必须立即丢弃底层事务对象"
+    );
+
+    let follow_ups = [
+        tx.execute("SELECT 1").await.unwrap_err(),
+        tx.query("SELECT 1").await.unwrap_err(),
+        tx.execute_with("SELECT 1", &[]).await.unwrap_err(),
+        tx.query_with("SELECT 1", &[]).await.unwrap_err(),
+        tx.execute_then_query("SELECT 1", &[], "SELECT 2")
+            .await
+            .unwrap_err(),
+    ];
+    for err in follow_ups {
+        assert!(
+            err.to_string().contains("poisoned"),
+            "后续语句必须报 poisoned，got: {err}"
+        );
+    }
+    let err = tx.commit().await.unwrap_err();
+    assert!(
+        err.to_string().contains("poisoned"),
+        "超时后 commit 绝不得静默 Ok，got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn poisoned_transaction_rejects_rollback() {
+    let tx = Transaction::with_inner(Box::new(TimeoutInner {
+        dropped: Arc::new(AtomicUsize::new(0)),
+    }));
+    tx.execute("SELECT 1").await.unwrap_err();
+    let err = tx.rollback().await.unwrap_err();
+    assert!(err.to_string().contains("poisoned"), "got: {err}");
+}
+
+#[test]
+fn dropped_poisoned_transaction_does_not_warn() {
+    let warns = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    with_warn_counter(Arc::clone(&warns), || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let tx = Transaction::with_inner(Box::new(TimeoutInner {
+                    dropped: dropped.clone(),
+                }));
+                tx.execute("SELECT 1").await.unwrap_err();
+                drop(tx);
+            });
+    });
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(warns.load(Ordering::SeqCst), 0, "作废事务 Drop 不得告警");
+}

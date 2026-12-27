@@ -240,6 +240,27 @@ impl SagaStateStore for SqlSagaStateStore {
         Ok(affected == 1)
     }
 
+    async fn renew_claim(&self, saga_id: &str, owner: &str) -> Result<bool, SagaError> {
+        let dialect = self.dialect()?;
+        let sql = format!(
+            "UPDATE {INSTANCES} SET updated_at = {} WHERE saga_id = {} AND owner = {}",
+            placeholder(dialect, 1),
+            placeholder(dialect, 2),
+            placeholder(dialect, 3),
+        );
+        let params = [
+            Value::String(now()?),
+            Value::String(saga_id.to_owned()),
+            Value::String(owner.to_owned()),
+        ];
+        let affected = self
+            .db
+            .execute_with(&sql, &params)
+            .await
+            .map_err(db_error)?;
+        Ok(affected > 0)
+    }
+
     async fn step_status(&self, saga_id: &str, step: &str) -> Result<StepStatus, SagaError> {
         let dialect = self.dialect()?;
         let sql = format!(

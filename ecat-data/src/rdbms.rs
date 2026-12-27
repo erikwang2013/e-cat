@@ -71,13 +71,38 @@ pub trait TransactionInner: Send {
 /// 静默返回 0 行影响，否则写操作会无声丢失。
 const NO_BACKING: &str = "transaction has no backing connection (created via Transaction::new)";
 
+/// 超时作废后的事务错误文案：底层事务已被丢弃并交由驱动/池回滚，
+/// 之后任何操作（含 commit/rollback）都必须报错，绝不静默成功。
+const POISONED: &str = "transaction already finished/poisoned: a previous statement timed out and the transaction was aborted";
+
+fn poisoned_error() -> RdbmsError {
+    RdbmsError::Database(POISONED.into())
+}
+
+/// 事务内部状态。`Poisoned` 表示某条语句超时后底层事务对象已被立即丢弃
+/// （驱动/池据此排队回滚），wrapper 进入 fail-closed 终态。
+enum TxSlot {
+    Placeholder,
+    Active(Box<dyn TransactionInner>),
+    Poisoned,
+}
+
 pub struct Transaction {
     committed: bool,
     rolled_back: bool,
     /// 在 `with_inner` 时从 inner 拷贝，避免 `dialect(&self)` 这个同步方法
     /// 需要等待异步锁。
     dialect: Dialect,
-    inner: tokio::sync::Mutex<Option<Box<dyn TransactionInner>>>,
+    inner: tokio::sync::Mutex<TxSlot>,
+}
+
+/// 语句超时即 fail-closed：丢弃底层事务对象（驱动/池在 Drop 时排队回滚），
+/// 并把 wrapper 置为 `Poisoned`，之后任何操作都报错。
+fn poison_on_timeout<T>(slot: &mut TxSlot, res: Result<T, RdbmsError>) -> Result<T, RdbmsError> {
+    if matches!(res, Err(RdbmsError::Timeout(_))) {
+        *slot = TxSlot::Poisoned;
+    }
+    res
 }
 
 impl Transaction {
@@ -90,7 +115,7 @@ impl Transaction {
             committed: false,
             rolled_back: false,
             dialect: Dialect::Standard,
-            inner: tokio::sync::Mutex::new(None),
+            inner: tokio::sync::Mutex::new(TxSlot::Placeholder),
         }
     }
 
@@ -100,32 +125,47 @@ impl Transaction {
             committed: false,
             rolled_back: false,
             dialect,
-            inner: tokio::sync::Mutex::new(Some(inner)),
+            inner: tokio::sync::Mutex::new(TxSlot::Active(inner)),
         }
     }
 
+    /// 提交事务。
+    ///
+    /// 被超时作废（poisoned）的事务提交必须返回错误，绝不静默 `Ok(())`；
+    /// 只有 [`Transaction::new`] 的空占位事务提交是空操作（`Ok(())`）。
     pub async fn commit(mut self) -> Result<(), RdbmsError> {
-        if let Some(inner) = self.inner.get_mut().as_mut() {
-            if let Err(e) = inner.commit().await {
-                // 底层事务已在失败时被取出/作废；标记为已结束，
-                // 避免 Drop 再按「未提交泄漏」告警并计一次泄漏。
-                self.rolled_back = true;
-                return Err(e);
+        if matches!(self.inner.get_mut(), TxSlot::Poisoned) {
+            return Err(poisoned_error());
+        }
+        let res = match self.inner.get_mut() {
+            TxSlot::Active(inner) => inner.commit().await,
+            TxSlot::Placeholder | TxSlot::Poisoned => Ok(()),
+        };
+        if let Err(e) = res {
+            if matches!(e, RdbmsError::Timeout(_)) {
+                // 提交超时同样状态不确定：立即丢弃底层事务并作废，绝不再可用。
+                *self.inner.get_mut() = TxSlot::Poisoned;
             }
+            // 底层事务已在失败时被取出/作废；标记为已结束，
+            // 避免 Drop 再按「未提交泄漏」告警并计一次泄漏。
+            self.rolled_back = true;
+            return Err(e);
         }
         self.committed = true;
         Ok(())
     }
 
+    /// 回滚事务。被超时作废的事务返回错误（回滚已由驱动/池排队执行，
+    /// 调用方不应把它当作正常回滚成功）。
     pub async fn rollback(mut self) -> Result<(), RdbmsError> {
         // 先置位：rollback 失败时底层连接通常也已作废，Drop 再按「未提交泄漏」
         // 告警只会误导（底层已无法回滚，告警也救不回来）。
         self.rolled_back = true;
-        if let Some(inner) = self.inner.get_mut().as_mut() {
-            inner.rollback().await?;
+        match self.inner.get_mut() {
+            TxSlot::Poisoned => Err(poisoned_error()),
+            TxSlot::Placeholder => Ok(()),
+            TxSlot::Active(inner) => inner.rollback().await,
         }
-        self.committed = false;
-        Ok(())
     }
 }
 
@@ -139,18 +179,22 @@ impl Default for Transaction {
 impl SqlExecutor for Transaction {
     async fn execute(&self, sql: &str) -> Result<u64, RdbmsError> {
         let mut guard = self.inner.lock().await;
-        match guard.as_mut() {
-            Some(inner) => inner.execute(sql).await,
-            None => Err(RdbmsError::Database(NO_BACKING.into())),
-        }
+        let res = match &mut *guard {
+            TxSlot::Active(inner) => inner.execute(sql).await,
+            TxSlot::Placeholder => Err(RdbmsError::Database(NO_BACKING.into())),
+            TxSlot::Poisoned => Err(poisoned_error()),
+        };
+        poison_on_timeout(&mut guard, res)
     }
 
     async fn query(&self, sql: &str) -> Result<Vec<Row>, RdbmsError> {
         let mut guard = self.inner.lock().await;
-        match guard.as_mut() {
-            Some(inner) => inner.query(sql).await,
-            None => Err(RdbmsError::Database(NO_BACKING.into())),
-        }
+        let res = match &mut *guard {
+            TxSlot::Active(inner) => inner.query(sql).await,
+            TxSlot::Placeholder => Err(RdbmsError::Database(NO_BACKING.into())),
+            TxSlot::Poisoned => Err(poisoned_error()),
+        };
+        poison_on_timeout(&mut guard, res)
     }
 
     async fn execute_with(
@@ -159,10 +203,12 @@ impl SqlExecutor for Transaction {
         params: &[serde_json::Value],
     ) -> Result<u64, RdbmsError> {
         let mut guard = self.inner.lock().await;
-        match guard.as_mut() {
-            Some(inner) => inner.execute_with(sql, params).await,
-            None => Err(RdbmsError::Database(NO_BACKING.into())),
-        }
+        let res = match &mut *guard {
+            TxSlot::Active(inner) => inner.execute_with(sql, params).await,
+            TxSlot::Placeholder => Err(RdbmsError::Database(NO_BACKING.into())),
+            TxSlot::Poisoned => Err(poisoned_error()),
+        };
+        poison_on_timeout(&mut guard, res)
     }
 
     async fn query_with(
@@ -171,10 +217,12 @@ impl SqlExecutor for Transaction {
         params: &[serde_json::Value],
     ) -> Result<Vec<Row>, RdbmsError> {
         let mut guard = self.inner.lock().await;
-        match guard.as_mut() {
-            Some(inner) => inner.query_with(sql, params).await,
-            None => Err(RdbmsError::Database(NO_BACKING.into())),
-        }
+        let res = match &mut *guard {
+            TxSlot::Active(inner) => inner.query_with(sql, params).await,
+            TxSlot::Placeholder => Err(RdbmsError::Database(NO_BACKING.into())),
+            TxSlot::Poisoned => Err(poisoned_error()),
+        };
+        poison_on_timeout(&mut guard, res)
     }
 
     /// 在**调用方已有的事务**里跑两条语句：不另开事务，也不提交 ——
@@ -190,13 +238,15 @@ impl SqlExecutor for Transaction {
         second: &str,
     ) -> Result<Vec<Row>, RdbmsError> {
         let mut guard = self.inner.lock().await;
-        match guard.as_mut() {
-            Some(inner) => {
-                inner.execute_with(first, first_params).await?;
-                inner.query(second).await
-            }
-            None => Err(RdbmsError::Database(NO_BACKING.into())),
-        }
+        let res = match &mut *guard {
+            TxSlot::Active(inner) => match inner.execute_with(first, first_params).await {
+                Ok(_) => inner.query(second).await,
+                Err(e) => Err(e),
+            },
+            TxSlot::Placeholder => Err(RdbmsError::Database(NO_BACKING.into())),
+            TxSlot::Poisoned => Err(poisoned_error()),
+        };
+        poison_on_timeout(&mut guard, res)
     }
 
     fn dialect(&self) -> Dialect {
@@ -206,12 +256,17 @@ impl SqlExecutor for Transaction {
 
 impl Drop for Transaction {
     fn drop(&mut self) {
+        if self.committed || self.rolled_back {
+            return;
+        }
+        // 超时作废的事务底层已丢弃、回滚已由驱动/池排队，不算泄漏。
+        if matches!(self.inner.get_mut(), TxSlot::Poisoned) {
+            return;
+        }
         // 这里只记日志与计数：Drop 里无法执行异步回滚，实际回滚依赖
         // 底层 sqlx / tiberius 事务在未提交时 Drop 自动回滚。
-        if !self.committed && !self.rolled_back {
-            crate::timeout::TRANSACTIONS_LEAKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tracing::warn!("transaction dropped without commit — rolling back");
-        }
+        crate::timeout::TRANSACTIONS_LEAKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::warn!("transaction dropped without commit — rolling back");
     }
 }
 

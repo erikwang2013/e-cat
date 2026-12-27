@@ -4,6 +4,10 @@
 //! 流程：`ShardPlan::diff` 生成搬移计划 → `backfill` 幂等回填 →
 //! `verify` 行数 + XOR checksum 核对 → `cutover` reload 新拓扑。
 //! 旧分片保留，`rollback` 只切回旧拓扑（不反向搬数据）。
+//!
+//! 限制：迁移 SQL 生成只面向逻辑表名，不支持 `ShardEndpoint::physical_table`；
+//! 旧/新目录中任一 endpoint 设置了该覆盖时 [`ShardMigrator::new`] 直接
+//! `ShardError::Config` fail closed，避免回填/校验/切流读写错物理表。
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -113,6 +117,8 @@ impl ShardMigrator {
     ) -> Result<Self, ShardError> {
         old_catalog.validate()?;
         new_catalog.validate()?;
+        reject_physical_tables(&old_catalog, "old")?;
+        reject_physical_tables(&new_catalog, "new")?;
         for mv in &plan.moves {
             let old_table = old_catalog.table(&mv.table)?;
             let new_table = new_catalog.table(&mv.table)?;
@@ -406,6 +412,19 @@ impl ShardMigrator {
 
 fn lock_error(error: LockError) -> ShardError {
     ShardError::Config(format!("migration lock: {error}"))
+}
+
+/// 迁移 SQL 只使用逻辑表名；任何 endpoint 配置了物理表覆盖都 fail closed。
+fn reject_physical_tables(catalog: &ShardCatalog, side: &str) -> Result<(), ShardError> {
+    for table in &catalog.tables {
+        if let Some(shard) = table.shards.iter().find(|s| s.physical_table.is_some()) {
+            return Err(ShardError::Config(format!(
+                "migration does not support physical_table ({side} catalog table `{}` shard `{}`)",
+                table.name, shard.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn move_id(mv: &ShardMove) -> String {

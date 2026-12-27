@@ -14,16 +14,17 @@ use ecat_data::{BackendKind, Dialect, RdbmsError, Row, TransactionInner, run_wit
 use sqlx::Executor as _;
 use std::time::Duration;
 
-/// 已结束（提交或回滚过）的事务再执行 SQL 的错误。
+/// 已结束（提交/回滚过）或已被超时作废的事务再执行 SQL / commit 的错误。
 fn tx_finished() -> RdbmsError {
-    RdbmsError::Database("transaction already finished".into())
+    RdbmsError::Database("transaction already finished/poisoned".into())
 }
 
 /// **超时语义**：四个执行方法与客户端一样套 [`run_with_timeout`] —— 事务里挂死的
-/// 查询一样会永久占住连接，事务不是例外。但超时把查询从半路切断后，**事务状态
-/// 不再确定**（服务端可能已执行、可能还在执行、也可能已中止），本 wrapper 不会
-/// 自作主张回滚，只返回 [`RdbmsError::Timeout`] 交由调用方判断；**调用方应当回滚
-/// 或直接丢弃本事务，不要在这个事务上继续执行**。
+/// 查询一样会永久占住连接，事务不是例外。超时把查询从半路切断后事务状态不再确定
+/// （服务端可能已执行、可能还在执行、也可能已中止），因此本 wrapper **fail-closed**：
+/// 立即丢弃底层 `sqlx::Transaction`（其 Drop 会把 ROLLBACK 排进连接，归还池后/下次
+/// 使用前执行），并把这之后的状态视为已结束/poisoned —— 后续任何语句、commit、
+/// rollback 都返回错误，commit 绝不会静默 `Ok(())`。
 macro_rules! tx_wrapper {
     ($name:ident, $db:ty, $rows:ident, $bind:ident) => {
         pub(crate) struct $name {
@@ -32,26 +33,42 @@ macro_rules! tx_wrapper {
             pub(crate) query_timeout: Option<Duration>,
         }
 
+        impl $name {
+            /// 超时即作废：丢弃底层事务对象触发驱动排队回滚；之后 `inner` 为
+            /// `None`，所有操作（含 commit/rollback）都走 [`tx_finished`] 报错。
+            fn poison_if_timeout<T>(
+                &mut self,
+                res: Result<T, RdbmsError>,
+            ) -> Result<T, RdbmsError> {
+                if matches!(res, Err(RdbmsError::Timeout(_))) {
+                    self.inner = None;
+                }
+                res
+            }
+        }
+
         #[async_trait]
         impl TransactionInner for $name {
             async fn execute(&mut self, sql: &str) -> Result<u64, RdbmsError> {
-                run_with_timeout(BackendKind::Rdbms, self.query_timeout, async {
+                let res = run_with_timeout(BackendKind::Rdbms, self.query_timeout, async {
                     let tx = self.inner.as_mut().ok_or_else(tx_finished)?;
                     tx.execute(sql)
                         .await
                         .map(|r| r.rows_affected())
                         .map_err(db_err)
                 })
-                .await
+                .await;
+                self.poison_if_timeout(res)
             }
 
             async fn query(&mut self, sql: &str) -> Result<Vec<Row>, RdbmsError> {
-                run_with_timeout(BackendKind::Rdbms, self.query_timeout, async {
+                let res = run_with_timeout(BackendKind::Rdbms, self.query_timeout, async {
                     let tx = self.inner.as_mut().ok_or_else(tx_finished)?;
                     let rows = tx.fetch_all(sql).await.map_err(db_err)?;
                     $rows(rows)
                 })
-                .await
+                .await;
+                self.poison_if_timeout(res)
             }
 
             async fn execute_with(
@@ -59,7 +76,7 @@ macro_rules! tx_wrapper {
                 sql: &str,
                 params: &[serde_json::Value],
             ) -> Result<u64, RdbmsError> {
-                run_with_timeout(BackendKind::Rdbms, self.query_timeout, async {
+                let res = run_with_timeout(BackendKind::Rdbms, self.query_timeout, async {
                     let tx = self.inner.as_mut().ok_or_else(tx_finished)?;
                     let q = $bind(sqlx::query(sql), params)?;
                     q.execute(&mut **tx)
@@ -67,7 +84,8 @@ macro_rules! tx_wrapper {
                         .map(|r| r.rows_affected())
                         .map_err(db_err)
                 })
-                .await
+                .await;
+                self.poison_if_timeout(res)
             }
 
             async fn query_with(
@@ -75,13 +93,14 @@ macro_rules! tx_wrapper {
                 sql: &str,
                 params: &[serde_json::Value],
             ) -> Result<Vec<Row>, RdbmsError> {
-                run_with_timeout(BackendKind::Rdbms, self.query_timeout, async {
+                let res = run_with_timeout(BackendKind::Rdbms, self.query_timeout, async {
                     let tx = self.inner.as_mut().ok_or_else(tx_finished)?;
                     let q = $bind(sqlx::query(sql), params)?;
                     let rows = q.fetch_all(&mut **tx).await.map_err(db_err)?;
                     $rows(rows)
                 })
-                .await
+                .await;
+                self.poison_if_timeout(res)
             }
 
             fn dialect(&self) -> Dialect {
@@ -89,17 +108,17 @@ macro_rules! tx_wrapper {
             }
 
             async fn commit(&mut self) -> Result<(), RdbmsError> {
-                if let Some(tx) = self.inner.take() {
-                    tx.commit().await.map_err(db_err)?;
-                }
-                Ok(())
+                let Some(tx) = self.inner.take() else {
+                    return Err(tx_finished());
+                };
+                tx.commit().await.map_err(db_err)
             }
 
             async fn rollback(&mut self) -> Result<(), RdbmsError> {
-                if let Some(tx) = self.inner.take() {
-                    tx.rollback().await.map_err(db_err)?;
-                }
-                Ok(())
+                let Some(tx) = self.inner.take() else {
+                    return Err(tx_finished());
+                };
+                tx.rollback().await.map_err(db_err)
             }
         }
     };

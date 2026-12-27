@@ -33,7 +33,12 @@ use uuid::Uuid;
 mod metrics;
 #[cfg(feature = "metrics")]
 pub use metrics::register_outbound_metrics;
+mod protection;
 mod redis_pool;
+pub use protection::{
+    BloomFilter, CacheProtection, MAX_LOCK_TTL, MIN_LOCK_TTL, NULL_KEY_PREFIX, ProtectConfig,
+    jitter_ttl,
+};
 use redis_pool::{RedisBackend, RedisConnGuard};
 pub use redis_pool::{RedisPool, RedisPoolConfig};
 

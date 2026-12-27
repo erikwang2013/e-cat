@@ -7,10 +7,12 @@
 //!
 //! 主拓扑先写，成功后才写镜像：主写失败时两侧都未半写；镜像失败返回
 //! `dual-write mirror failed` 错误，不静默吞掉。物理同一性只认底层客户端
-//! `Arc` 指针相同；URL 和分片名都不是证据。客户端不同时，无论分片名是否相同，
-//! 默认都报错（分片名只用于错误信息）；调用方必须显式选择：
-//! [`DualWrite::assume_distinct`]（两边都写，要求 SQL 幂等/可重放）或
-//! [`DualWrite::assume_same`]（只写主拓扑，断言两侧是同一物理目标）。
+//! `Arc` 指针相同且物理表映射一致；URL 和分片名都不是证据。客户端不同或
+//! 物理表映射不同时，无论分片名是否相同，默认都报错（分片名只用于错误信息）；
+//! 调用方必须显式选择：[`DualWrite::assume_distinct`]（两边都写，要求 SQL
+//! 幂等/可重放）或 [`DualWrite::assume_same`]（只写主拓扑，断言两侧是同一
+//! 物理目标）。两侧的 SQL 各自经 [`KeyedClient`] 按该侧分片的 `physical_table`
+//! 改写，因此双写天然支持旧/新目录不同的物理表名。
 //! 两次写不在同一事务内：镜像失败时主写已提交，不要用 [`DualWriteClient`] 重试
 //! （会重复主写）；应通过 [`DualWriteClient::mirror_client`] 重放同一语句，或
 //! 在切流前用 `verify()` 对账。主写与镜像写之间的崩溃窗口仍然存在；`after_cutover`
@@ -85,19 +87,21 @@ impl<'a> DualWrite<'a> {
     pub fn for_key(&self, table: &str, key: &Value) -> Result<DualWriteClient, ShardError> {
         let (primary_shard, primary) = self.primary.for_key_with_shard(table, key)?;
         let (mirror_shard, mirror) = self.mirror.for_key_with_shard(table, key)?;
-        let mirror = if std::sync::Arc::ptr_eq(primary.client(), mirror.client()) {
-            // 同一个客户端实例就是同一物理目标；名字不同也一样。
+        let same_physical = std::sync::Arc::ptr_eq(primary.client(), mirror.client())
+            && primary.physical_table() == mirror.physical_table();
+        let mirror = if same_physical {
+            // 同一个客户端实例且物理表映射一致才是同一物理目标。
             None
         } else {
-            // 客户端不同永远不是「不同物理目标」的证明，与分片名是否相同无关。
+            // 客户端或物理表映射不同永远不是「不同物理目标」的证明，与分片名无关。
             match self.identity {
                 IdentityPolicy::Error => {
                     return Err(ShardError::Config(format!(
                         "dual-write: shard `{primary_shard}` in the {} topology and shard \
-                         `{mirror_shard}` in the {} topology use different clients; physical \
-                         identity is unproven. Call DualWrite::assume_same() if they are the same \
-                         physical shard, or DualWrite::assume_distinct() (requires \
-                         idempotent/replay-safe SQL) to write both.",
+                         `{mirror_shard}` in the {} topology use different clients or physical \
+                         tables; physical identity is unproven. Call DualWrite::assume_same() if \
+                         they are the same physical shard, or DualWrite::assume_distinct() \
+                         (requires idempotent/replay-safe SQL) to write both.",
                         self.primary_topology, self.mirror_topology
                     )));
                 }

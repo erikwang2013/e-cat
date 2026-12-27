@@ -10,6 +10,8 @@ use ecat_data_sqlx::{PoolParams, SqlxClient};
 use serde_json::json;
 use tokio::sync::{Mutex, Notify};
 
+mod leases;
+
 use crate::{
     MemorySagaStateStore, Saga, SagaContext, SagaError, SagaState, SagaStateStore, SagaStatus,
     SagaStep, SqlSagaStateStore, StepStatus,

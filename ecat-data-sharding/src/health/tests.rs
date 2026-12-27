@@ -26,6 +26,7 @@ fn catalog(shards: &[&str]) -> ShardCatalog {
                 .map(|name| ShardEndpoint {
                     name: (*name).into(),
                     url: None,
+                    physical_table: None,
                 })
                 .collect(),
         }],
