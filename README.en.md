@@ -88,7 +88,7 @@ Client Request
 - **API-first**: Protobuf-defined APIs, error codes, and metadata; prost + tonic-prost-build code generation
 - **Dual protocol**: HTTP (axum) and gRPC (tonic) sharing one tower::Layer middleware chain
 - **Pluggable**: Registry, Config, Logging, Encoding via trait abstractions, production-ready defaults
-- **Middleware**: Built-in Recovery, Tracing, Logging, Timeout, RateLimit, Security, CircuitBreaker, MetricsLayer, RetryLayer, ValidateLayer, and CORS (cors feature) layers, composed with tower::ServiceBuilder
+- **Middleware**: Built-in Recovery, Tracing, Logging, Timeout, RateLimit, Security, CircuitBreaker, MetricsLayer, RetryLayer, ValidateLayer, IdempotencyLayer, and CORS (cors feature) layers, composed with tower::ServiceBuilder
 - **Lifecycle**: Builder pattern, concurrent servers, SIGTERM/SIGINT handling, start/stop hooks
 - **Type-safe**: Protobuf-based error codes with compile-time HTTP status mapping
 - **Observable**: tracing + OpenTelemetry (OTLP) + Prometheus + Health endpoints (/health, /ready)
@@ -98,7 +98,8 @@ Client Request
 - **Messaging**: MessageQueue trait + EventBus local/remote Pub/Sub
 - **Multi-protocol**: HTTP, gRPC, WebSocket, GraphQL unified routing
 - **Multi-source data**: RDBMS (SQLite/PG/MySQL/TiDB/SQL Server/Doris/StarRocks), cache (Redis/Memcached), search (OpenSearch/Elasticsearch), graph (Neo4j/NebulaGraph/ArangoDB), TSDB (InfluxDB/IoTDB/QuestDB/TDengine), document (MongoDB), wide-column (HBase/Cassandra), object storage (S3/MinIO/HDFS), OLAP/lakehouse (ClickHouse/Trino/Druid/Kylin/Spark/Flink/Hive/Iceberg/Delta Sharing/Hudi/Paimon)
-- **Data-layer scale-out**: sharding (ShardRouter / scatter / Snowflake / outbox), hot/cold tiering (ArchiveJob / TieredQuery / ClickHouse / S3), shard migration, Saga, opt-in XA 2PC, fencing lock, Consul/etcd topology, and a shared Redis pool; feature-gated and default-off (see the [data-layer scale-out guide](docs/data-layer-scaleout.en.md))
+- **Data-layer scale-out**: sharding (ShardRouter / scatter / Snowflake / outbox, client-mode physical table mapping), hot/cold tiering (ArchiveJob / TieredQuery / ClickHouse / S3), shard migration, Saga (lease heartbeat), opt-in XA 2PC (including the cross-shard `begin_xa` helper), fencing lock, Consul/etcd topology, and a shared Redis pool; feature-gated and default-off (see the [data-layer scale-out guide](docs/data-layer-scaleout.en.md))
+- **Cache protection and request idempotency**: `CacheProtection` adds negative caching (penetration), singleflight + Redis rebuild mutex (breakdown), and TTL jitter (avalanche); `IdempotencyLayer` deduplicates by `Idempotency-Key`, returns 409 while in progress, replays completed responses, and releases claims on cancellation (memory / Redis stores)
 
 ### Kratos Concept Mapping
 
@@ -216,11 +217,12 @@ default-off and opt-in.
 
 | Capability | Entry point | Key API / notes |
 |---|---|---|
-| Sharding | `ecat-data-sharding` | `ShardRouter::for_key` binds a shard; `scatter` merges across shards; Snowflake IDs; outbox/relay |
+| Sharding | `ecat-data-sharding` | `ShardRouter::for_key` binds a shard; `scatter` merges across shards; client-mode `physical_table` mapping and SQL rewrite; Snowflake IDs; outbox/relay |
 | Hot/cold tiering | `ecat-data-tiering` | `ArchiveJob` + `ColdSink` (ClickHouse/S3); `TieredQuery` crosses the boundary; `ecat-tier` CLI |
 | Shard migration | `migrate` feature | `ShardPlan::diff` → backfill → verify → cutover → rollback; a checksum mismatch blocks cutover |
-| Distributed consistency | `ecat-lock` / `ecat-saga` / `ecat-data-2pc` | fencing token, reverse-compensating Saga, opt-in XA 2PC (MySQL/PostgreSQL only) |
-| Topology and connections | `consul` / `etcd` / `redis` | Consul/etcd topology watch; `RedisPool` shares cache+lock connections |
+| Distributed consistency | `ecat-lock` / `ecat-saga` / `ecat-data-2pc` / `ecat-data-sharding` | fencing token, reverse-compensating Saga + lease heartbeat, opt-in XA 2PC (MySQL/PostgreSQL only), cross-shard `begin_xa` (feature `2pc`) |
+| Topology and connections | `consul` / `etcd` / `redis` | Consul/etcd topology watch; `RedisPool` shares cache+lock connections; `CacheProtection` guards the three Redis cache failure modes |
+| Request idempotency | `ecat-middleware` | `IdempotencyLayer`: key dedupe, completed response replay, concurrent 409, cancellation release; memory / Redis stores |
 | Lifecycle | `ecat` `worker` feature | `AppBuilder::background_worker` startup/shutdown wiring |
 
 The target MySQL line is 8.4 LTS / 9.x; both proxy and client-direct modes are supported.
@@ -532,6 +534,11 @@ let validate = ValidateLayer::from_fn(|req: &http::Request<axum::body::Body>| {
 // CORS: requires the "cors" feature on ecat-middleware
 use ecat_middleware::{CorsLayer, AllowOrigin};
 let cors = CorsLayer::new().allow_origin(AllowOrigin::any());
+
+// Idempotency: dedupe by Idempotency-Key and replay completed responses; duplicates get 409;
+// cancellation/panic releases the claim automatically
+use ecat_middleware::IdempotencyLayer;
+let idempotency = IdempotencyLayer::new(); // use with_store for RedisIdempotencyStore (feature "redis")
 ```
 
 ### Error Handling
@@ -585,6 +592,11 @@ fn get_user(id: u64) -> Result<User, Error> {
 - **`join` table names and ON conditions are not whitelist-validated (ecat-orm)**: `join(table, on)` takes strings, and strings carry no type information; same trust boundary as `filter_raw`.
 - **Shard migration (ecat-data-sharding)**: scalar columns only; BLOB/BYTEA is rejected before backfill/verify/cutover (unreadable metadata is also refused). Hash re-sharding is "backfill + `DualWrite`"; physical identity is only the same client `Arc`. Same-named shards with different clients fail by default; choose `assume_distinct()` (write both, requires idempotent/replay-safe SQL) or `assume_same()` (primary only) explicitly. On a mirror failure the primary is already committed: replay the same statement via `mirror_client()`, never by retrying through `DualWriteClient`; the primary/mirror crash window still needs `verify()` before cutover. `rollback` restores routing only and does not copy data back.
 - **opt-in 2PC (ecat-data-2pc)**: MySQL/PostgreSQL only. The coordinator DB is a single point; production needs external HA. Recovery cross-checks each participant's `xa_recover` in-doubt list for `prepared`/`committing` only and falls back to log replay when `xa_recover` fails; `rolling_back` and `started` always replay from the log. Run recovery only at startup/before accepting 2PC work (or when this process owns no active 2PC transactions), never periodically in a serving process — it would roll back this process's live `started` branches (a crashed process's branches are rolled back by the database when the pinned connection drops). Each participant's pool must be pinned to the single server holding its branches; do not put a load-balanced proxy in front of an XA participant unless it guarantees session/server affinity for XA RECOVER and the prepared XID; otherwise an empty in-doubt list is not conclusive. 2PC also assumes a single writer per coordinator DB at a time; recovery must not run concurrently with a process that still owns active branches, and multi-instance deployments need an external leader/owner lease.
+- **Physical-table rewrite (ecat-data-sharding)**: `physical_table` uses a lexical rewriter that only replaces identifiers byte-equal to the logical table name (same-named columns/aliases are rewritten too); it is not a full SQL parser; the migration executor fails closed on physical-table overrides; inside a transaction, a rewrite failure on the second statement of `execute_then_query` happens after the first executed, so callers must roll back.
+- **Cache protection (ecat-data-redis)**: when the distributed lock cannot be acquired or errors, `CacheProtection` falls back to a direct load (duplicate loads possible); async release on drop needs a Tokio runtime, otherwise the lock TTL (capped at 60s) expires it; `BloomFilter` is single-process; negative entries use a reserved NUL-prefixed key namespace, disabled when `null_ttl=0`.
+- **HTTP idempotency (ecat-middleware)**: the request fingerprint is `method + path?query` only (no body hash); only responses up to `max_body_bytes` are cached; only UTF-8 headers are stored; Redis store Lua scripts are not exercised against a live Redis.
+- **Transaction timeout (ecat-data / ecat-data-sqlx / ecat-data-mssql)**: a statement timeout inside a transaction immediately drops the underlying transaction and marks it poisoned, so later operations and commit/rollback all error; cancelling `commit().await` mid-flight leaves the server-side outcome unknown.
+- **Saga leases (ecat-saga)**: `run`/`resume` renew the lease every `lease_timeout/3`; `with_lease_timeout(0)` disables renewal; the same guard covers the compensation path (no dedicated blocking-compensation test).
 - **Cold-tier CLI (ecat-data-tiering)**: cold backends are configured by environment variables; ClickHouse Basic Auth requires both `ECAT_CLICKHOUSE_USERNAME` and `ECAT_CLICKHOUSE_PASSWORD` (empty values count as unset), and setting only one non-empty variable is a config error. The cold probe and the archive-lag state query each get their own full `probe_timeout` budget (worst case ~2×, not shared).
 
 ## Design Goals

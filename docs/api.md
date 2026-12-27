@@ -60,6 +60,8 @@ Error::new(ErrorCode::InvalidArgument, "bad_request", "user id must be positive"
 | API 版本路由 | ecat-versioning | `/v1/...` 前缀版本路由 |
 | 认证 | ecat-auth | JWT / API Key 中间件；JWT 密钥需 ≥32 字节，可链式 `required_issuer`/`required_audience` |
 | gRPC 客户端 | ecat-transport-grpc | 集成服务发现与负载均衡 |
+| HTTP 幂等 | ecat-middleware | `IdempotencyLayer`（`Idempotency-Key` 去重 / 重放 / 并发 409 / 取消释放）；内存或 `RedisIdempotencyStore`（`redis` feature） |
+| 缓存防护 | ecat-data-redis | `CacheProtection::{new, with_lock, get_or_load}`、`ProtectConfig`、`jitter_ttl`、`BloomFilter`；负缓存 + singleflight + 分布式锁重建 + TTL 抖动 |
 
 ## 服务间通信
 
@@ -70,6 +72,9 @@ Error::new(ErrorCode::InvalidArgument, "bad_request", "user id must be positive"
 ## 数据后端接口
 
 所有数据后端（`ecat-data-*`）通过统一 trait（`RdbmsClient` 管事务、`SqlExecutor` 管执行与方言 / `Cache` / `SearchClient` / `GraphClient` / `TsdbClient` / `DocumentClient` / `StorageClient`）抽象；REST 类后端（Neo4j / NebulaGraph / ArangoDB / InfluxDB / IoTDB / QuestDB / TDengine / OpenSearch / Elasticsearch / S3）基于 `base_url` 访问对应 HTTP 接口。连接配置见 [数据库配置教程](database-config-tutorial.md)。
+
+`Transaction` 未提交被 drop 时依赖底层驱动/连接池回滚；事务内语句超时会立即丢弃底层事务并
+标记 poisoned，之后任何语句与 `commit`/`rollback` 都返回错误（不会再返回 `Ok`）。
 
 ## 数据层横向扩展接口（7.2.0）
 
@@ -82,12 +87,14 @@ Error::new(ErrorCode::InvalidArgument, "bad_request", "user id must be positive"
 |---|---|
 | `ShardCatalog` / `ShardingConfig` | 表拓扑、哈希/区间算法、部署模式校验 |
 | `ShardRouter::new(catalog, clients)` | 校验目录与客户端；`reload` 热替换，旧 `KeyedClient` 保留旧快照 |
-| `ShardRouter::for_key(table, key) -> KeyedClient` | 按请求绑定分片；六个执行方法同分片，无键报错 |
+| `ShardRouter::for_key(table, key) -> KeyedClient` | 按请求绑定分片；六个执行方法同分片，无键报错；配置 `physical_table` 时改写逻辑表名 |
+| `ShardEndpoint::physical_table: Option<String>` | client 模式物理表名（单段或 `schema.table`），`KeyedClient`/`scatter`/`DualWrite` 自动改写；proxy 模式禁止；`migrate` 对覆盖 fail closed |
 | `ShardRouter::scatter(&ScatterRequest)` | 跨分片扇出、总超时、按主键归并去重分页；部分失败整体报错 |
 | `Snowflake` | 全局 ID；并发唯一、时钟回拨报错 |
 | `OutboxStore` / `OutboxRelay` | 租约 claim、幂等完成、退避重试、积压探针 |
 | `ShardPlan::diff(old, new)` | 生成 range 区间搬移或 hash 全表复制计划 |
 | `ShardMigrator::{backfill, verify, cutover, rollback}` | 游标回填、XOR checksum 校验、verified 才切流、只切回旧拓扑 |
+| `ShardRouter::begin_xa` / `ShardXaTx` | feature `2pc`；按 keys 命中分片开启 XA 分支，`execute_for_key` 单条写语句 + 物理表改写，`commit`/`rollback` |
 
 ```rust
 let keyed = router.for_key("orders", &json!(42))?;
@@ -121,15 +128,16 @@ let page = router.scatter(&ScatterRequest {
 | 接口 | 说明 |
 |---|---|
 | `FencedLock::{acquire_fenced, validate_fence}` | 单调 fence；失败获取也递增；`FenceGuard { token, fence }` |
-| `Saga::{run, resume}` + `SagaStateStore` | 顺序执行、逆序补偿、状态持久化续跑；`Failed` 不自动重试 |
-| `TwoPhaseCoordinator::{begin, recover}` / `DistributedTx::{execute, commit, rollback}` | 仅 MySQL/PostgreSQL；协调日志 `distributed_tx`；XA 连接固定 |
+| `Saga::{run, resume}` + `SagaStateStore` | 顺序执行、逆序补偿、状态持久化续跑；`renew_claim` 租约心跳防并发抢占（`lease_timeout/3` 续期，默认 300s）；`Compensating`/`Failed` 可 `resume` 重试补偿 |
+| `TwoPhaseCoordinator::{begin, recover}` / `DistributedTx::{execute, commit, rollback}` | 仅 MySQL/PostgreSQL；协调日志 `distributed_tx`；租约心跳 + `with_lease_timeout`；Drop/取消尽力清理；XA 连接固定；跨分片用 `ShardRouter::begin_xa`（feature `2pc`） |
 | `RedisPool::{connect, cache, lock, status}` / `RedisPoolConfig` | cache 与 lock 共享 `Arc<Pool>`；旧单连接构造器保留 |
 | `ConsulTopologySource` / `EtcdTopologySource` | `load`/`watch`；坏 JSON fail-closed 或保留最后已知 |
 | `AppBuilder::background_worker` | `Deps: FnOnce(Shutdown) -> Future`；启动 spawn、停机等待 |
 
 ### 不接入自动路由的能力
 
-2PC 不被 `KeyedClient` / `scatter` 自动使用；迁移、归档与 Saga 都是显式 API。这样默认路径
+2PC 不被 `KeyedClient` / `scatter` 自动使用；迁移、归档与 Saga 都是显式 API。跨分片 XA 需
+显式启用 `ecat-data-sharding` 的 `2pc` feature 并调用 `ShardRouter::begin_xa`。这样默认路径
 不会因为引入 feature 而改变事务边界或重试语义。
 
 ## ORM（ecat-orm）

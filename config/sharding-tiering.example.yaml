@@ -11,6 +11,7 @@ database:
   query_timeout_secs: 30
 
 # 分库分表：proxy 模式由 ShardingSphere-Proxy 路由；client 模式由 e-cat 直连分片。
+# client 模式可选 physical_table（单段或 schema.table）实现同库物理分表；proxy 模式禁止。
 sharding:
   mode: proxy
   catalog:
