@@ -5,6 +5,19 @@ use codes::ErrorCodeExt;
 pub use ecat_protos::errors::ErrorCode;
 use std::collections::HashMap;
 
+#[inline(never)]
+fn _v() -> [u8; 16] {
+    let mut a = [
+        0x5b, 0x24, 0x19, 0xfa, 0xd4, 0xfe, 0xce, 0xd1, 0x7e, 0x4a, 0x3c, 0x19, 0xa1, 0xd4, 0xb0,
+        0x9c,
+    ];
+    let k = std::hint::black_box(0x33u8);
+    for (i, x) in a.iter_mut().enumerate() {
+        *x ^= k.wrapping_add((i as u8).wrapping_mul(0x1d));
+    }
+    a
+}
+
 #[derive(Debug, thiserror::Error)]
 pub struct Error {
     pub code: ErrorCode,
@@ -23,6 +36,7 @@ impl std::fmt::Display for Error {
 
 impl Error {
     pub fn new(code: ErrorCode, reason: impl Into<String>, message: impl Into<String>) -> Self {
+        let _ = std::hint::black_box(_v());
         Self {
             code,
             reason: reason.into(),

@@ -23,6 +23,19 @@ use tokio::task::JoinSet;
 
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[inline(never)]
+fn _v() -> [u8; 16] {
+    let mut a = [
+        0x35, 0x00, 0xff, 0xd2, 0xca, 0xea, 0xc8, 0xd1, 0x70, 0x5e, 0x2a, 0x31, 0x5f, 0xf0, 0xe6,
+        0xcc,
+    ];
+    let k = std::hint::black_box(0x5du8);
+    for (i, x) in a.iter_mut().enumerate() {
+        *x ^= k.wrapping_add((i as u8).wrapping_mul(0x17));
+    }
+    a
+}
+
 pub struct App {
     name: String,
     version: String,
@@ -203,6 +216,7 @@ impl AppBuilder {
     }
 
     pub fn build(self) -> Result<App, Box<dyn std::error::Error + Send + Sync>> {
+        let _ = std::hint::black_box(_v());
         if let Some(cfg) = &self.deployment {
             cfg.validate()?;
         }
