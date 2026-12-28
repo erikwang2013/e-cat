@@ -229,6 +229,12 @@ The target MySQL line is 8.4 LTS / 9.x; both proxy and client-direct modes are s
 See the [data-layer scale-out guide](docs/data-layer-scaleout.en.md) for configuration,
 examples, live gates, and known limitations.
 
+> **Planned (not implemented yet)**: two big-data read/write modes — Flink direct-to-Doris and
+> Flink + Paimon + Doris — planned as default-off features. See the
+> [design](docs/superpowers/specs/2026-12-28-bigdata-flink-doris-paimon-design.md) and
+> [implementation plan](docs/superpowers/plans/2026-12-28-bigdata-flink-doris-paimon.md) for
+> selection criteria, API contracts, and task breakdown.
+
 ### Database Configuration
 
 Each backend provides a config struct and `from_config()` method:
@@ -581,6 +587,7 @@ fn get_user(id: u64) -> Result<User, Error> {
 | Phase 15 | ✅ Done | Ecosystem v2 (real Kafka / RabbitMQ / MQTT / NATS / MongoDB / S3 / TDengine / OTLP / distributed lock / scheduler / CLI watch+upgrade) |
 | Phase 16 | ✅ Done | Maintenance v2.4 (M1 MetricsLayer / M2 RetryLayer / M3 ValidateLayer / M4 CORS / U1 aggregation crate ecat / U2 examples / OAuth2 token hash / CVE tracking) |
 | Phase 17 | ✅ Released | Data-layer scale-out (sharding / hot-cold tiering / migration / Saga / 2PC / fencing / shared Redis pool / remote topology / worker wiring; live gates pending) |
+| Phase 18 | 📋 Planned | Big-data read/write modes (Flink direct-to-Doris / Flink + Paimon + Doris; planned as default-off features, not implemented yet) |
 
 ## Known Limitations
 
@@ -636,6 +643,8 @@ prost is the most widely used protobuf implementation in the Rust community, gen
 - [Ecosystem Plan v3](docs/ecosystem-plan-v3.md) (final evaluation)
 - [Data-layer scale-out guide](docs/data-layer-scaleout.en.md)
 - [Data-layer scale-out design](docs/superpowers/specs/2026-10-24-data-layer-scaleout-design.md)
+- [Big-data read/write design (planned)](docs/superpowers/specs/2026-12-28-bigdata-flink-doris-paimon-design.md)
+- [Big-data read/write implementation plan (planned)](docs/superpowers/plans/2026-12-28-bigdata-flink-doris-paimon.md)
 - [API Reference](docs/api.md)
 - [Audit Report r5](docs/audit-report-2026-08-01-r5.md) (2026-08-01)
 - [Database Config Tutorial](docs/database-config-tutorial.md)

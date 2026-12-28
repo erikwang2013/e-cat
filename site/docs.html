@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ecat 安装与使用 | Rust 微服务框架文档</title>
 <meta name="description" content="安装 ecat-cli，创建服务，组合中间件，连接 34 个数据平台、编排 4 个工作流引擎，使用 ORM，并查阅分库分表/冷热分层、全链路性能基准、技术栈、Kratos 映射与已知限制。">
-<meta name="keywords" content="Ecat 安装,ecat-cli,Rust 微服务,ORM,数据平台,Trino,Flink,HBase,Cassandra,Iceberg,Delta Sharing,工作流,分库分表,冷热分层,缓存防护,幂等,性能基准,中间件,Kratos">
+<meta name="keywords" content="Ecat 安装,ecat-cli,Rust 微服务,ORM,数据平台,Trino,Flink,HBase,Cassandra,Iceberg,Delta Sharing,工作流,分库分表,冷热分层,缓存防护,幂等,大数据,Flink,Doris,Paimon,性能基准,中间件,Kratos">
 <meta name="theme-color" content="#0a0e13">
 <meta name="color-scheme" content="dark">
 <meta name="robots" content="index,follow,max-snippet:-1,max-image-preview:large,max-video-preview:-1">
@@ -549,6 +549,27 @@ bash scripts/perf/fullchain.sh --middleware</code></pre>
         </div>
         <p class="quickstart-note"><a class="text-link" href="https://github.com/erikwang2013/e-cat/blob/main/docs/performance.md" target="_blank" rel="noopener" data-i18n="perf.docsRepoLink">完整方法与测试环境：docs/performance.md</a></p>
       </div>
+    </div>
+  </section>
+  <section class="section" id="bigdata">
+    <div class="shell">
+      <div class="section-head reveal">
+        <h2 data-i18n="bigdata.title">大数据读写（规划中）</h2>
+        <p data-i18n="bigdata.lead">Flink 直写 Doris 与 Flink + Paimon + Doris 两种模式：目前为规划阶段、尚未实现，计划全部通过默认关闭的 feature 提供。</p>
+      </div>
+      <div class="bento">
+        <article class="bento-cell span-6 reveal">
+          <div class="bento-head"><span class="bento-icon"><svg class="icon" aria-hidden="true"><use href="assets/icons/sprite.svg#i-database"></use></svg></span><h3 data-i18n="bigdata.card1Title">模式 A：Flink 直写 Doris</h3></div>
+          <p data-i18n="bigdata.card1Desc">Source → Flink ETL → Doris 内表，Doris 既是唯一事实源也是查询引擎。适合实时看板、高并发 OLAP、以聚合/宽表为主且热保留 7–30 天、下游主要是 Doris/BI 的场景。</p>
+          <div class="bento-list"><span class="chip chip--accent">Flink</span><span class="chip chip--accent">Doris</span><span class="chip chip--accent">Stream Load</span><span class="chip">默认关闭</span></div>
+        </article>
+        <article class="bento-cell span-6 reveal">
+          <div class="bento-head"><span class="bento-icon"><svg class="icon" aria-hidden="true"><use href="assets/icons/sprite.svg#i-stack-2"></use></svg></span><h3 data-i18n="bigdata.card2Title">模式 B：Flink + Paimon + Doris</h3></div>
+          <p data-i18n="bigdata.card2Desc">Flink 先写 Paimon（对象存储湖表）作为单一事实源，再聚合/物化到 Doris 热查询层。适合原始明细长期留存、回放/回算与多引擎共享；Doris 的 Paimon 外部 catalog 由集群侧配置。</p>
+          <div class="bento-list"><span class="chip chip--teal">Flink</span><span class="chip chip--teal">Paimon</span><span class="chip chip--teal">Doris</span><span class="chip">默认关闭</span></div>
+        </article>
+      </div>
+      <p class="quickstart-note"><a class="text-link" href="https://github.com/erikwang2013/e-cat/blob/dev/docs/superpowers/specs/2026-12-28-bigdata-flink-doris-paimon-design.md" target="_blank" rel="noopener" data-i18n="bigdata.designLink">设计稿（规划中）</a> · <a class="text-link" href="https://github.com/erikwang2013/e-cat/blob/dev/docs/superpowers/plans/2026-12-28-bigdata-flink-doris-paimon.md" target="_blank" rel="noopener" data-i18n="bigdata.planLink">实现计划（规划中）</a></p>
     </div>
   </section>
 </main>

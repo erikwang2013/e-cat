@@ -190,6 +190,11 @@ sql:
 > 这两个开关无法通过 URL 参数设置，必须走配置字段或
 > `SqlxClient::connect_with_mysql_compat()`。StarRocks 的 prepared DML 兼容性
 > 依版本而异；如遇 1295，可在 URL 加 `?statement-cache-capacity=0` 并改用文本协议。
+>
+> **规划中（尚未实现）**：Flink 直写 Doris 与 Flink + Paimon + Doris 两种大数据读写模式
+> 计划以默认关闭的 feature 提供（Flink SQL 构建、作业提交/状态/取消、Doris 读写便捷入口）；
+> 选型与任务拆分见 [设计稿](superpowers/specs/2026-12-28-bigdata-flink-doris-paimon-design.md)与
+> [实现计划](superpowers/plans/2026-12-28-bigdata-flink-doris-paimon.md)。
 
 #### `warm_up()` — 预热
 

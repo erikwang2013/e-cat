@@ -221,6 +221,11 @@ Ecat中文名：一只猫
 MySQL 目标版本为 8.4 LTS / 9.x；代理模式与客户端直连模式都保留。完整配置、代码示例、live gate
 与已知限制见 [数据层横向扩展指南](docs/data-layer-scaleout.md)。
 
+> **规划中（尚未实现）**：Flink 直写 Doris 与 Flink + Paimon + Doris 两种大数据读写模式，计划全部通过
+> 默认关闭的 feature 提供；选择条件、接口契约与任务拆分见
+> [设计稿](docs/superpowers/specs/2026-12-28-bigdata-flink-doris-paimon-design.md)与
+> [实现计划](docs/superpowers/plans/2026-12-28-bigdata-flink-doris-paimon.md)。
+
 ### 数据库配置示例
 
 每个数据后端提供 `XxxConfig` 结构体和 `from_config()` 方法，将连接信息从代码中解耦到配置文件：
@@ -605,6 +610,7 @@ fn get_user(id: u64) -> Result<User, Error> {
 | Phase 15 | ✅ 完成 | 生态扩展 v2（真 Kafka / RabbitMQ / MQTT / NATS / MongoDB / S3 / TDengine / OTLP / 分布式锁 / 调度 / CLI watch+upgrade） |
 | Phase 16 | ✅ 完成 | 维护强化 v2.4（M1 MetricsLayer / M2 RetryLayer / M3 ValidateLayer / M4 CORS / U1 聚合 crate ecat / U2 examples / OAuth2 token hash / CVE 跟踪） |
 | Phase 17 | ✅ 已发布 | 数据层横向扩展（分库分表 / 冷热分层 / 迁移 / Saga / 2PC / fencing / Redis 共享池 / 远程拓扑 / worker 接线；live gates 待真机） |
+| Phase 18 | 📋 规划中 | 大数据读写模式（Flink 直写 Doris / Flink + Paimon + Doris；计划以默认关闭的 feature 提供，尚未实现） |
 
 ## 已知限制
 
@@ -660,6 +666,8 @@ prost 是 Rust 社区最广泛使用的 protobuf 实现，编译期生成类型�
 - [生态规划 v3](docs/ecosystem-plan-v3.md)（最终评估）
 - [数据层横向扩展指南](docs/data-layer-scaleout.md)
 - [数据层横向扩展设计](docs/superpowers/specs/2026-10-24-data-layer-scaleout-design.md)
+- [大数据读写设计（规划中）](docs/superpowers/specs/2026-12-28-bigdata-flink-doris-paimon-design.md)
+- [大数据读写实现计划（规划中）](docs/superpowers/plans/2026-12-28-bigdata-flink-doris-paimon.md)
 - [API 参考](docs/api.md)
 - [审计报告 r5](docs/audit-report-2026-08-01-r5.md)（2026-08-01）
 - [数据库配置教程](docs/database-config-tutorial.md)

@@ -140,6 +140,19 @@ let page = router.scatter(&ScatterRequest {
 显式启用 `ecat-data-sharding` 的 `2pc` feature 并调用 `ShardRouter::begin_xa`。这样默认路径
 不会因为引入 feature 而改变事务边界或重试语义。
 
+### 规划中：大数据读写模式（尚未实现）
+
+> 以下能力目前只有设计与实现计划，尚未在 crate 中提供代码或 feature；落地后计划全部通过默认关闭的 feature 提供。
+
+| 模式 | 计划入口 / feature | 适用场景 |
+|---|---|---|
+| Flink 直写 Doris | `ecat-data-flink` 的 `doris` + `jobs`（聚合 feature `flink-doris`） | 实时看板、高并发 OLAP；数据以聚合/宽表为主、热保留 7–30 天、下游主要是 Doris/BI |
+| Flink + Paimon + Doris | `ecat-data-flink` 的 `paimon` + `doris` + `jobs`（聚合 feature `flink-paimon-doris`）；Doris 查询经 `ecat-data-sqlx`（`mysql_compat: "doris"`） | 原始明细需长期留存/回放/回算、多引擎共享，或 Paimon 作为单一事实源、Doris 作为热服务层 |
+
+选择指南、接口契约、安全边界与验收门禁见
+[设计稿](superpowers/specs/2026-12-28-bigdata-flink-doris-paimon-design.md)与
+[实现计划](superpowers/plans/2026-12-28-bigdata-flink-doris-paimon.md)。
+
 ## ORM（ecat-orm）
 
 `ecat-orm` 提供实体派生宏、类型安全的查询构建器、CRUD、关联预加载与迁移。数据操作统一取

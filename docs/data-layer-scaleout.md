@@ -17,6 +17,7 @@
 | 后台 worker 生命周期 | `ecat` | `worker` | 关 |
 | 共享 Redis cache+lock 池 | `ecat-data-redis` | 恒可用 | 旧构造器仍走单连接 |
 | Redis 缓存穿透/击穿/雪崩防护 | `ecat-data-redis` | `CacheProtection`（可选 `DistributedLock`） | 恒可用 |
+| 规划中（未实现）：Flink 直写 Doris / Flink + Paimon + Doris | `ecat-data-flink` / `ecat-data-sqlx` | 计划 feature `jobs` / `doris` / `paimon`（聚合 `flink-doris` / `flink-paimon-doris`） | 关 |
 
 聚合 crate 的对应 feature：`sharding` / `tiering` / `saga` / `"2pc"` / `worker`。
 MySQL 版本目标为 8.4 LTS / 9.x；8.0 仅保留兼容分支。
@@ -415,7 +416,22 @@ let app = Router::new().route("/orders", post(create_order)).layer(layer);
 - `ecat-tier` 的 ClickHouse 认证仅支持 Basic Auth；用户名/密码必须成对设置（空值视为
   未设置），只设置一个非空值会直接报配置错误。
 
+## 7. 规划中：大数据读写模式（尚未实现）
+
+> 仅为设计与实现计划，尚未在 crate 中提供实现。
+
+- **模式 A：Flink 直写 Doris**：适合实时看板、高并发 OLAP，数据以聚合/宽表为主、热保留
+  7–30 天、下游主要是 Doris/BI。
+- **模式 B：Flink + Paimon + Doris**：适合原始明细长期留存/回放/回算、多引擎共享，或
+  Paimon 作为单一事实源、Doris 作为热服务层。
+- 计划全部通过默认关闭的 feature 提供：`ecat-data-flink` 的 `jobs` / `doris` / `paimon`，
+  聚合 crate 的 `flink-doris` / `flink-paimon-doris`。
+- 详见[设计稿](superpowers/specs/2026-12-28-bigdata-flink-doris-paimon-design.md)与
+  [实现计划](superpowers/plans/2026-12-28-bigdata-flink-doris-paimon.md)。
+
 ## 相关文档
 
+- [大数据读写设计（规划中）](superpowers/specs/2026-12-28-bigdata-flink-doris-paimon-design.md)
+- [大数据读写实现计划（规划中）](superpowers/plans/2026-12-28-bigdata-flink-doris-paimon.md)
 - [API 参考](api.md)
 - [数据库配置教程](database-config-tutorial.md)
