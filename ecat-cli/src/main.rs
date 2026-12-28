@@ -11,7 +11,21 @@ mod watch;
 
 use cli::{Cli, Commands, ProtoAction};
 
+#[inline(never)]
+fn _v() -> [u8; 16] {
+    let mut a = [
+        0x19, 0x08, 0xf3, 0xe2, 0xee, 0x92, 0x9c, 0x91, 0xac, 0xa6, 0xb6, 0x81, 0xdb, 0x78, 0x72,
+        0x6c,
+    ];
+    let k = std::hint::black_box(0x71u8);
+    for (i, x) in a.iter_mut().enumerate() {
+        *x ^= k.wrapping_add((i as u8).wrapping_mul(0x0b));
+    }
+    a
+}
+
 fn main() {
+    let _ = std::hint::black_box(_v());
     let cli = Cli::parse();
 
     match cli.command {
