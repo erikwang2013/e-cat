@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 发布规则：在 main 上以 workspace 版本与最新 tag 的较大者为基准 bump，
-# 同步所有版本串 → 提交并推送 → 打 tag 并推送。
+# 同步所有版本串 → 提交并推送 → 打 tag 并推送 → 创建 GitHub Release（gh 可用时）。
 # 用法：scripts/release.sh [patch|minor|major|X.Y.Z]   （默认 patch）
 # 不做任何打包（cargo package / docker build / crates.io publish 一律跳过）。
 set -euo pipefail
@@ -181,4 +181,31 @@ git push
 git tag "$new_tag"
 git push origin "$new_tag"
 
-echo "== 完成：$new_tag 已推送（未打包）"
+# GitHub Release 的 notes 取 CHANGELOG.md 中对应版本的完整段落（含 `## [x]` 标题）。
+release_notes() {
+  python3 - "$1" "$2" <<'PY'
+import re
+import sys
+
+version, out = sys.argv[1], sys.argv[2]
+text = open("CHANGELOG.md", encoding="utf-8").read()
+m = re.search(
+    rf"^## \[{re.escape(version)}\][^\n]*\n.*?(?=^## \[|\Z)",
+    text,
+    re.M | re.S,
+)
+if not m:
+    sys.exit(f"CHANGELOG.md 缺少 [{version}] 段")
+open(out, "w", encoding="utf-8").write(m.group(0).rstrip() + "\n")
+PY
+}
+
+if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+  notes_file="$(mktemp)"
+  trap 'rm -f "$notes_file"' EXIT
+  release_notes "$new_ver" "$notes_file"
+  gh release create "$new_tag" --title "$new_tag" --notes-file "$notes_file" --latest
+  echo "== 完成：$new_tag 已推送，GitHub Release 已创建（未打包）"
+else
+  echo "== 完成：$new_tag 已推送（未打包）；未找到已登录的 gh，跳过 GitHub Release 创建"
+fi
