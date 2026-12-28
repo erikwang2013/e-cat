@@ -192,6 +192,12 @@ sql:
 > or `SqlxClient::connect_with_mysql_compat()`. StarRocks prepared-DML
 > compatibility varies by version; on error 1295, add `?statement-cache-capacity=0`
 > to the URL and switch to the text protocol.
+>
+> **Planned (not implemented yet)**: the Flink direct-to-Doris and
+> Flink + Paimon + Doris big-data read/write modes are planned as default-off
+> features (Flink SQL builders, statement submit/status/cancel, Doris read/write
+> convenience). See the [design](https://github.com/erikwang2013/e-cat/blob/dev/docs/superpowers/specs/2026-12-28-bigdata-flink-doris-paimon-design.md)
+> and [implementation plan](https://github.com/erikwang2013/e-cat/blob/dev/docs/superpowers/plans/2026-12-28-bigdata-flink-doris-paimon.md).
 
 #### `warm_up()` — Warm-up
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## [12.0.1] — 2026-12-28
+
+### Docs
+
+- 新增大数据读写模式规划：Flink 直写 Doris（模式 A）与 Flink + Paimon + Doris（模式 B）的
+  启用条件、接口契约、安全边界、默认关闭 feature 规划（`jobs` / `doris` / `paimon`、
+  `flink-doris` / `flink-paimon-doris`）及实现计划；尚未实现，代码与公开 API 无变化。
+- README（中英）、`docs/api.md`、`docs/data-layer-scaleout.md` / `.en.md`、
+  `docs/database-config-tutorial.md`（含英文镜像）与静态站点（首页、文档页、版本日志、时间线、
+  英文 i18n、社交预览）同步标注规划中入口与模式适用条件。
+- `docs/dependency-cve-tracking.md`（含 12 份 i18n）与性能文档同步到 12.0.1。
+
 ## [12.0.0] — 2026-12-28
 
 ### Breaking

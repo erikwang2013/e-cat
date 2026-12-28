@@ -1,6 +1,6 @@
 # Ecat data-layer scale-out
 
-> Status: `12.0.0` (current). This page describes additive, default-off data-layer
+> Status: `12.0.1` (current). This page describes additive, default-off data-layer
 > capabilities introduced in 7.2.0 and hardened in 7.2.1. Existing `SqlExecutor` / `RdbmsClient` / `Cache` / `Entity` /
 > `Dialect` APIs and config fields are unchanged; new behavior ships in new crates and features.
 
@@ -17,6 +17,7 @@
 | Background worker lifecycle | `ecat` | `worker` | off |
 | Shared Redis cache+lock pool | `ecat-data-redis` | always available | old constructors stay single-connection |
 | Redis cache penetration/breakdown/avalanche protection | `ecat-data-redis` | `CacheProtection` (optional `DistributedLock`) | always available |
+| Planned (not implemented): Flink direct-to-Doris / Flink + Paimon + Doris | `ecat-data-flink` / `ecat-data-sqlx` | planned features `jobs` / `doris` / `paimon` (facade `flink-doris` / `flink-paimon-doris`) | off |
 
 Facade features: `sharding` / `tiering` / `saga` / `"2pc"` / `worker`.
 The target MySQL line is 8.4 LTS / 9.x; 8.0 support is compatibility-only.
@@ -471,7 +472,25 @@ let app = Router::new().route("/orders", post(create_order)).layer(layer);
 - `ecat-tier` ClickHouse auth supports only Basic Auth; the username/password pair is
   all-or-nothing (empty values count as unset; a lone non-empty variable is rejected).
 
+## 7. Planned: big-data read/write modes (not implemented yet)
+
+> Design and implementation plan only; no code or features exist in the crates yet.
+
+- **Mode A: Flink writes directly to Doris** — fits real-time dashboards and
+  high-concurrency OLAP, mostly aggregate/wide tables with a 7–30 day hot window
+  and a single Doris/BI consumer.
+- **Mode B: Flink + Paimon + Doris** — fits long-term raw retention,
+  replay/backfill and multi-engine sharing, with Paimon as the single source of
+  truth and Doris as the hot serving layer.
+- Planned as default-off features: `jobs` / `doris` / `paimon` in
+  `ecat-data-flink`, and `flink-doris` / `flink-paimon-doris` in the `ecat`
+  facade.
+- See the [design](https://github.com/erikwang2013/e-cat/blob/dev/docs/superpowers/specs/2026-12-28-bigdata-flink-doris-paimon-design.md)
+  and [implementation plan](https://github.com/erikwang2013/e-cat/blob/dev/docs/superpowers/plans/2026-12-28-bigdata-flink-doris-paimon.md).
+
 ## Related
 
+- [Big-data read/write design (planned)](https://github.com/erikwang2013/e-cat/blob/dev/docs/superpowers/specs/2026-12-28-bigdata-flink-doris-paimon-design.md)
+- [Big-data read/write implementation plan (planned)](https://github.com/erikwang2013/e-cat/blob/dev/docs/superpowers/plans/2026-12-28-bigdata-flink-doris-paimon.md)
 - [API reference](api.md)
 - [Database config tutorial](database-config-tutorial.md)

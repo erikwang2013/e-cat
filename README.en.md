@@ -229,6 +229,12 @@ The target MySQL line is 8.4 LTS / 9.x; both proxy and client-direct modes are s
 See the [data-layer scale-out guide](docs/data-layer-scaleout.en.md) for configuration,
 examples, live gates, and known limitations.
 
+> **Planned (not implemented yet)**: two big-data read/write modes — Flink direct-to-Doris and
+> Flink + Paimon + Doris — planned as default-off features. See the
+> [design](https://github.com/erikwang2013/e-cat/blob/dev/docs/superpowers/specs/2026-12-28-bigdata-flink-doris-paimon-design.md) and
+> [implementation plan](https://github.com/erikwang2013/e-cat/blob/dev/docs/superpowers/plans/2026-12-28-bigdata-flink-doris-paimon.md) for
+> selection criteria, API contracts, and task breakdown.
+
 ### Database Configuration
 
 Each backend provides a config struct and `from_config()` method:
@@ -580,6 +586,7 @@ fn get_user(id: u64) -> Result<User, Error> {
 | Phase 15 | ✅ Done | Ecosystem v2 (real Kafka / RabbitMQ / MQTT / NATS / MongoDB / S3 / TDengine / OTLP / distributed lock / scheduler / CLI watch+upgrade) |
 | Phase 16 | ✅ Done | Maintenance v2.4 (M1 MetricsLayer / M2 RetryLayer / M3 ValidateLayer / M4 CORS / U1 aggregation crate ecat / U2 examples / OAuth2 token hash / CVE tracking) |
 | Phase 17 | ✅ Released | Data-layer scale-out (sharding / hot-cold tiering / migration / Saga / 2PC / fencing / shared Redis pool / remote topology / worker wiring; live gates pending) |
+| Phase 18 | 📋 Planned | Big-data read/write modes (Flink direct-to-Doris / Flink + Paimon + Doris; planned as default-off features, not implemented yet) |
 
 ## Known Limitations
 
