@@ -14,8 +14,8 @@ default = []
 metrics = ["dep:ecat-metrics"]
 
 [dependencies]
-ecat-transport = { version = "12.0.0", path = "../ecat-transport" }
-ecat-metrics = { version = "12.0.0", path = "../ecat-metrics", optional = true }
+ecat-transport = { version = "12.0.1", path = "../ecat-transport" }
+ecat-metrics = { version = "12.0.1", path = "../ecat-metrics", optional = true }
 axum.workspace = true
 tokio = { workspace = true, features = ["net", "sync", "macros", "rt"] }
 tower.workspace = true
