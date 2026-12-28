@@ -1019,7 +1019,7 @@ checksum = "a4ae5f15dda3c708c0ade84bfee31ccab44a3da4f88015ed22f63732abe300c8"
 
 [[package]]
 name = "databases"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "ecat-data",
@@ -1176,7 +1176,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "ecat"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "ecat-auth",
@@ -1207,7 +1207,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-auth"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "axum",
  "http",
@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-bench"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "axum",
  "ecat-metrics",
@@ -1236,7 +1236,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-circuit-breaker"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "axum",
  "serde",
@@ -1249,7 +1249,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-cli"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "clap",
  "libc",
@@ -1258,7 +1258,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-client"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "reqwest",
@@ -1269,7 +1269,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-config"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "serde",
@@ -1281,7 +1281,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-config-remote"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1295,7 +1295,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "ecat-circuit-breaker",
@@ -1308,7 +1308,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-2pc"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "ecat-data",
@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-arangodb"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1342,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-cassandra"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "ecat-circuit-breaker",
@@ -1359,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-clickhouse"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1376,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-delta-sharing"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "axum",
  "ecat-circuit-breaker",
@@ -1391,7 +1391,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-druid"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1407,7 +1407,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-elasticsearch"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-flink"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1440,7 +1440,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-hadoop"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1457,7 +1457,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-hbase"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1475,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-iceberg"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "axum",
  "ecat-circuit-breaker",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-influxdb"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1507,7 +1507,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-iotdb"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1524,7 +1524,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-kylin"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1540,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-memcached"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "ecat-data",
@@ -1552,7 +1552,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-mongodb"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "ecat-circuit-breaker",
@@ -1569,7 +1569,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-mssql"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "base64",
@@ -1590,7 +1590,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-nebulagraph"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-neo4j"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-opensearch"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1641,7 +1641,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-questdb"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1657,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-redis"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "deadpool",
@@ -1676,7 +1676,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-s3"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1697,7 +1697,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-sharding"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1718,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-spark"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1734,7 +1734,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-sqlx"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "base64",
@@ -1753,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-tdengine"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-tiering"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1794,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-data-trino"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1810,7 +1810,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-errors"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "ecat-protos",
  "http",
@@ -1820,7 +1820,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-events"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1834,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-graphql"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1846,7 +1846,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-health"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1858,7 +1858,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-lock"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "thiserror 2.0.19",
@@ -1867,14 +1867,14 @@ dependencies = [
 
 [[package]]
 name = "ecat-logging"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "ecat-tracing",
 ]
 
 [[package]]
 name = "ecat-metadata"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "http",
  "tonic",
@@ -1882,7 +1882,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-metrics"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "axum",
  "ecat-data-mssql",
@@ -1894,7 +1894,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-middleware"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1913,7 +1913,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-mq"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1924,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-mq-kafka"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1941,7 +1941,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-mq-mqtt"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1956,7 +1956,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-mq-nats"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -1972,7 +1972,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-mq-rabbitmq"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1986,7 +1986,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-openapi"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1994,7 +1994,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-orm"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "base64",
@@ -2009,7 +2009,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-orm-derive"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2018,7 +2018,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-protos"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "prost",
  "tonic",
@@ -2028,7 +2028,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-registry"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "serde",
@@ -2040,7 +2040,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-registry-consul"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2054,7 +2054,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-registry-etcd"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2069,7 +2069,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-saga"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "ecat-data",
@@ -2084,7 +2084,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-scheduler"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "tokio",
  "tracing",
@@ -2093,7 +2093,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-security"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "axum",
  "http",
@@ -2107,7 +2107,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-tls"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "rcgen",
  "reqwest",
@@ -2118,7 +2118,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-tracing"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "ecat-metadata",
  "http",
@@ -2131,7 +2131,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-transport"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "tokio",
@@ -2139,7 +2139,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-transport-grpc"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2157,7 +2157,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-transport-http"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2173,7 +2173,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-transport-ws"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2187,7 +2187,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-versioning"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "axum",
  "tokio",
@@ -2196,7 +2196,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-workflow"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2211,7 +2211,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-workflow-airflow"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-workflow-azkaban"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2238,7 +2238,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-workflow-dolphinscheduler"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2252,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "ecat-workflow-oozie"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2491,7 +2491,7 @@ dependencies = [
 
 [[package]]
 name = "fullchain-bench"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "axum",
  "ecat-bench",
@@ -2749,7 +2749,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "helloworld"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "axum",
  "ecat",
@@ -3543,7 +3543,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "middleware"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "axum",
  "ecat",
@@ -6341,7 +6341,7 @@ dependencies = [
 
 [[package]]
 name = "websocket"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "ecat",
  "ecat-transport-ws",
