@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:image="http://www.google.com/schemas/sitemap-image/1.1" xmlns:xhtml="http://www.w3.org/1999/xhtml">
   <url>
     <loc>https://e-cat.erik.xyz/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://e-cat.erik.xyz/"/>
+    <xhtml:link rel="alternate" hreflang="en" href="https://e-cat.erik.xyz/?lang=en"/>
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://e-cat.erik.xyz/"/>
     <lastmod>2026-12-28</lastmod>
     <changefreq>monthly</changefreq>
     <priority>1.0</priority>
@@ -12,18 +15,27 @@
   </url>
   <url>
     <loc>https://e-cat.erik.xyz/docs.html</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://e-cat.erik.xyz/docs.html"/>
+    <xhtml:link rel="alternate" hreflang="en" href="https://e-cat.erik.xyz/docs.html?lang=en"/>
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://e-cat.erik.xyz/docs.html"/>
     <lastmod>2026-12-28</lastmod>
     <changefreq>monthly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
     <loc>https://e-cat.erik.xyz/changelog.html</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://e-cat.erik.xyz/changelog.html"/>
+    <xhtml:link rel="alternate" hreflang="en" href="https://e-cat.erik.xyz/changelog.html?lang=en"/>
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://e-cat.erik.xyz/changelog.html"/>
     <lastmod>2026-12-28</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
   <url>
     <loc>https://e-cat.erik.xyz/pet.html</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://e-cat.erik.xyz/pet.html"/>
+    <xhtml:link rel="alternate" hreflang="en" href="https://e-cat.erik.xyz/pet.html?lang=en"/>
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://e-cat.erik.xyz/pet.html"/>
     <lastmod>2026-12-28</lastmod>
     <changefreq>monthly</changefreq>
     <priority>0.6</priority>

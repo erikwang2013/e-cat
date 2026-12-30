@@ -1,0 +1,16 @@
+# Ecat
+
+> Ecat 是对标 Kratos v3 的 Rust 微服务框架：API-first，HTTP 与 gRPC 共享 tower 中间件，74 个 crate，34 个数据平台，覆盖数据层横向扩展、工作流编排与全链路性能基准，内置 ORM。
+
+- URL: https://e-cat.erik.xyz/
+- Languages: zh-CN, en
+- English: append ?lang=en to any page URL
+- Author: erik (https://erik.xyz)
+- Sitemap: https://e-cat.erik.xyz/sitemap.xml
+
+## 中文页面
+
+- [一只猫 Ecat | 对标 Kratos 的 Rust 微服务框架](https://e-cat.erik.xyz/): Ecat 是对标 Kratos v3 的 Rust 微服务框架：API-first，HTTP 与 gRPC 共享 tower 中间件，74 个 crate，34 个数据平台，覆盖数据层横向扩展、工作流编排与全链路性能基准，内置 ORM。
+- [Ecat 版本日志 | Rust 微服务框架](https://e-cat.erik.xyz/changelog.html): Ecat 的发布历史：31 个发布版本，当前版本 12.0.1；包含 34 项数据平台扩展、工作流编排、数据层横向扩展与全链路性能基准。
+- [Ecat 安装与使用 | Rust 微服务框架文档](https://e-cat.erik.xyz/docs.html): 安装 ecat-cli，创建服务，组合中间件，连接 34 个数据平台、编排 4 个工作流引擎，使用 ORM，并查阅分库分表/冷热分层、全链路性能基准、技术栈、Kratos 映射与已知限制。
+- [Ecat 项目宠物 | 13 个矢量表情与 CLI](https://e-cat.erik.xyz/pet.html): Ecat 项目宠物的 13 个矢量形态：主形象加 12 种表情。预览、复制 ecat pet 命令，或设为返回顶部按钮，全部随 ecat-cli 打包。

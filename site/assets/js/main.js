@@ -164,6 +164,13 @@
   /* Language */
 
   const storedLang = storage.get("ecat-lang");
+  let initialLang = storedLang === "en" ? "en" : "zh";
+  try {
+    const queryLang = new URLSearchParams(location.search).get("lang");
+    if (queryLang === "en" || queryLang === "zh") initialLang = queryLang;
+  } catch {
+    /* Ignore malformed URLs. */
+  }
   const langToggle = document.getElementById("lang-toggle");
   if (langToggle) {
     langToggle.addEventListener("click", () => {
@@ -481,5 +488,5 @@
     { once: true },
   );
 
-  applyLang(storedLang === "en" ? "en" : "zh");
+  applyLang(initialLang);
 })();
